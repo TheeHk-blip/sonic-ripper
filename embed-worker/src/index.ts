@@ -1,22 +1,38 @@
 export default {
 	async fetch(request, env): Promise<Response> {
+		if (request.method !== 'GET' && request.method !== 'HEAD') {
+			return new Response('Method Not Allowed', {
+				status: 405,
+				headers: { Allow: 'GET, HEAD' },
+			});
+		}
+
 		const url = new URL(request.url);
 
 		if (url.pathname !== '/embed') {
 			return new Response('Not Found', { status: 404 });
 		}
 
-		const clientIp = request.headers.get('CF-Connecting-IP') ?? 'unknown';
-		const { success } = await env.EMBED_RATE_LIMITER.limit({ key: clientIp });
-		if (!success) {
-			return new Response('Too Many Requests', { status: 429 });
-		}
-
 		const rawVideoId = url.searchParams.get('v') ?? '';
-		const safeVideoId = rawVideoId.replace(/[^a-zA-Z0-9_-]/g, '');
-
-		if (!safeVideoId) {
+		if (!/^[a-zA-Z0-9_-]{11}$/.test(rawVideoId)) {
 			return new Response('Missing or invalid video id', { status: 400 });
+		}
+		const safeVideoId = rawVideoId;
+
+		const clientIp = request.headers.get('CF-Connecting-IP') ?? 'unknown';
+		try {
+			const { success } = await env.EMBED_RATE_LIMITER.limit({ key: clientIp });
+			if (!success) {
+				return new Response('Too Many Requests', {
+					status: 429,
+					headers: {
+						'Retry-After': '60',
+						'Cache-Control': 'no-store',
+					},
+				});
+			}
+		} catch {
+			return new Response('Service Unavailable', { status: 503 });
 		}
 
 		const html = `<!DOCTYPE html>
@@ -33,7 +49,7 @@ export default {
 			</head>
 			<body>
 	  <div id="player"></div>
-	  <script src="https://www.youtube.com/iframe_api"></script>
+	  <script src="https://www.youtube.com/iframe_api" onerror="window.parent.postMessage({ source: 'sonic-embed', type: 'error', data: null }, '*')"></script>
 	  <script>
 	    var player;
 	    function send(type, data) {
@@ -62,8 +78,8 @@ export default {
 			headers: {
 				'Content-Type': 'text/html; charset=utf-8',
 				'Referrer-Policy': 'strict-origin-when-cross-origin',
-				'Access-Control-Allow-Origin': '*',
-				'Cache-Control': 'no-store',
+				'X-Content-Type-Options': 'nosniff',
+				'Cache-Control': 'public, max-age=300',
 			},
 		});
 	},

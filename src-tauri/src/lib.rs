@@ -1,9 +1,10 @@
 mod host;
+mod tray;
 
 use std::sync::Arc;
 
 use sonic_core::{AppError, AppResult, HostRef};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 use crate::host::TauriHost;
 
@@ -12,33 +13,45 @@ fn host(state: &tauri::State<'_, HostRef>) -> HostRef {
 }
 
 #[tauri::command]
-fn set_spotify_client_token_cmd(token: String) {
-    sonic_core::spotify::set_spotify_client_token(token);
+async fn set_spotify_client_token_cmd(token: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || sonic_core::spotify::set_spotify_client_token(token))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_spotify_client_token_cmd() -> Option<String> {
-    sonic_core::spotify::spotify_client_token()
+async fn get_spotify_client_token_cmd() -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(sonic_core::spotify::spotify_client_token)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn set_pathfinder_hash_cmd(hash: String) {
-    sonic_core::spotify::set_pathfinder_hash(hash);
+async fn set_pathfinder_hash_cmd(hash: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || sonic_core::spotify::set_pathfinder_hash(hash))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_pathfinder_hash_cmd() -> Option<String> {
-    sonic_core::spotify::pathfinder_hash()
+async fn get_pathfinder_hash_cmd() -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(sonic_core::spotify::pathfinder_hash)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn set_album_hash_cmd(hash: String) {
-    sonic_core::spotify::set_get_album_hash(hash);
+async fn set_album_hash_cmd(hash: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || sonic_core::spotify::set_get_album_hash(hash))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_album_hash_cmd() -> Option<String> {
-    sonic_core::spotify::get_album_hash()
+async fn get_album_hash_cmd() -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(sonic_core::spotify::get_album_hash)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -74,16 +87,24 @@ async fn download_batch(
 }
 
 #[tauri::command]
-fn cancel_download(state: tauri::State<'_, HostRef>, track_id: String) -> bool {
-    host(&state).registry().cancel_track(&track_id)
+async fn cancel_download(state: tauri::State<'_, HostRef>, track_id: String) -> Result<bool, String> {
+    let h = host(&state);
+    tokio::task::spawn_blocking(move || h.registry().cancel_track(&track_id))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn cancel_batch(state: tauri::State<'_, HostRef>, track_ids: Vec<String>) -> u32 {
-    track_ids
-        .iter()
-        .filter(|id| host(&state).registry().cancel_track(id))
-        .count() as u32
+async fn cancel_batch(state: tauri::State<'_, HostRef>, track_ids: Vec<String>) -> Result<u32, String> {
+    let h = host(&state);
+    tokio::task::spawn_blocking(move || {
+        track_ids
+            .iter()
+            .filter(|id| h.registry().cancel_track(id))
+            .count() as u32
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -131,6 +152,79 @@ async fn set_ytdlp_clients(
     sonic_core::settings::set_ytdlp_clients(host(&state), clients).await
 }
 
+#[tauri::command]
+fn get_network_status() -> sonic_core::NetworkStatus {
+    sonic_core::network::current_network_status()
+}
+
+#[tauri::command]
+async fn set_speed_limit_kbps(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, HostRef>,
+    limit_kbps: Option<u64>,
+) -> AppResult<sonic_core::settings::AppSettings> {
+    let settings = sonic_core::settings::set_speed_limit_kbps(host(&state), limit_kbps).await?;
+    let _ = app.emit("settings-updated", &settings);
+    Ok(settings)
+}
+
+#[tauri::command]
+async fn set_tray_behavior(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, HostRef>,
+    close_to_tray: Option<bool>,
+    minimize_to_tray: Option<bool>,
+) -> AppResult<sonic_core::settings::AppSettings> {
+    let settings =
+        sonic_core::settings::set_tray_behavior(host(&state), close_to_tray, minimize_to_tray)
+            .await?;
+    tray::set_behavior_flags(settings.close_to_tray, settings.minimize_to_tray);
+    let _ = app.emit("settings-updated", &settings);
+    Ok(settings)
+}
+
+#[tauri::command]
+fn hide_to_tray(app: tauri::AppHandle) {
+    tray::hide_main_window(&app);
+}
+
+#[tauri::command]
+fn show_from_tray(app: tauri::AppHandle) {
+    tray::show_main_window(&app);
+}
+
+#[tauri::command]
+async fn discover_artist_catalog(
+    state: tauri::State<'_, HostRef>,
+    req: sonic_core::CatalogDiscoverRequest,
+) -> AppResult<sonic_core::CatalogDiscoverResult> {
+    sonic_core::discover_artist_catalog(host(&state), req).await
+}
+
+#[tauri::command]
+async fn download_artist_catalog(
+    state: tauri::State<'_, HostRef>,
+    req: sonic_core::CatalogDownloadRequest,
+) -> AppResult<sonic_core::CatalogDownloadResult> {
+    sonic_core::download_artist_catalog(host(&state), req).await
+}
+
+#[tauri::command]
+async fn cancel_artist_catalog(state: tauri::State<'_, HostRef>) -> Result<bool, String> {
+    let h = host(&state);
+    tokio::task::spawn_blocking(move || sonic_core::cancel_artist_catalog(&h))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn fix_artist_folder(
+    state: tauri::State<'_, HostRef>,
+    req: sonic_core::FixTagsRequest,
+) -> AppResult<sonic_core::FixTagsResult> {
+    sonic_core::fix_artist_folder(host(&state), req).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -150,14 +244,42 @@ pub fn run() {
             ));
 
             let sync_host = runtime.clone();
+            if let Ok(persisted) =
+                tauri::async_runtime::block_on(sonic_core::settings::load_settings(&runtime))
+            {
+                sonic_core::network::set_speed_limit_kbps(persisted.speed_limit_kbps);
+                tray::set_behavior_flags(persisted.close_to_tray, persisted.minimize_to_tray);
+            }
+
+            let initial_network = sonic_core::network::current_network_status();
+            if let Err(err) = tray::init_tray(app.handle(), &initial_network) {
+                sonic_core::logger::warn(format!("[Tray] failed to initialize tray icon: {err}"));
+            }
+
+            let monitor_host = runtime.clone();
             tauri::async_runtime::spawn(async move {
                 sonic_core::settings::sync_persisted_youtube_cookies(&sync_host).await;
+                sonic_core::network::start_monitor(monitor_host);
             });
 
             std::panic::set_hook(Box::new(|info| {
                 sonic_core::logger::error(info.to_string());
             }));
             Ok(())
+        })
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                if !tray::allow_exit() && tray::close_to_tray_enabled() {
+                    api.prevent_close();
+                    tray::hide_main_window(window.app_handle());
+                }
+            }
+            tauri::WindowEvent::Resized(_) => {
+                if tray::minimize_to_tray_enabled() && window.is_minimized().unwrap_or(false) {
+                    tray::hide_main_window(window.app_handle());
+                }
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             analyze,
@@ -172,12 +294,21 @@ pub fn run() {
             set_cookies_from_browser,
             set_download_concurrency,
             set_ytdlp_clients,
+            get_network_status,
+            set_speed_limit_kbps,
+            set_tray_behavior,
+            hide_to_tray,
+            show_from_tray,
             set_spotify_client_token_cmd,
             get_spotify_client_token_cmd,
             set_pathfinder_hash_cmd,
             get_pathfinder_hash_cmd,
             set_album_hash_cmd,
             get_album_hash_cmd,
+            discover_artist_catalog,
+            download_artist_catalog,
+            cancel_artist_catalog,
+            fix_artist_folder,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

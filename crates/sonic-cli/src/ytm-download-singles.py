@@ -64,15 +64,16 @@ def main():
             if norm(title) in album_titles:
                 print(f'[{i}/{len(singles)}] SKIP album track: {title}', file=log, flush=True)
                 continue
-            meta = s.get('meta', {})
-            artist = meta.get('artist') or args.artist
+            artist = args.artist
             existing = [f for f in dest.glob('*.opus') if title.casefold() in f.name.casefold()]
             if existing:
                 print(f'[{i}/{len(singles)}] SKIP exists: {title}', file=log, flush=True)
                 continue
             before = set(dest.glob('*.opus'))
             print(f'[{i}/{len(singles)}] {title} -> {s["url"]}', file=log, flush=True)
-            p = subprocess.run(base + ['--url', s['url']], capture_output=True, text=True)
+            p = subprocess.run(
+                base + ['--performer-hint', args.artist, '--url', s['url']],
+                capture_output=True, text=True)
             new = set(dest.glob('*.opus')) - before
             if not new:
                 err = '\n'.join((p.stdout + p.stderr).splitlines()[-6:])
@@ -80,15 +81,14 @@ def main():
                 continue
             for f in sorted(new):
                 updates = {}
-                if artist and artist != tag(f, 'artist'):
-                    updates['artist'] = artist
                 if title and title != tag(f, 'title'):
                     updates['title'] = title
                 if updates:
                     tmp = f.with_suffix('.patched.opus')
                     tmp.write_bytes(set_tags(f.read_bytes(), updates))
                     tmp.replace(f)
-                target = dest / f'{sanitize(artist)} - {sanitize(title)}.opus'
+                tagged_artist = tag(f, 'artist') or artist
+                target = dest / f'{sanitize(tagged_artist)} - {sanitize(title)}.opus'
                 if f != target and not target.exists():
                     f.rename(target)
                 print(f'  OK: {target.name}', file=log, flush=True)

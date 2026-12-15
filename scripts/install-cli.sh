@@ -23,6 +23,7 @@ PY_SCRIPTS=(
   opus_settags.py
   opus_retag.py
   normalize_ampersand_tags.py
+  fix_artist_tags.py
 )
 
 log() { printf '\033[1;33m==>\033[0m %s\n' "$*"; }
@@ -162,7 +163,26 @@ export SONIC_TOOLS_DIR
 exec "\$SONIC_TOOLS_DIR/sonic-cli" "\$@"
 EOF
 
-chmod +x "$BIN_DIR/get-catalog" "$BIN_DIR/sonic-cli"
+cat >"$BIN_DIR/fix-artist-tags" <<EOF
+#!/usr/bin/env sh
+set -e
+: "\${SONIC_TOOLS_DIR:=\$HOME/.sonic-cli}"
+: "\${SONIC_BINARIES_DIR:=\$SONIC_TOOLS_DIR}"
+export SONIC_TOOLS_DIR SONIC_BINARIES_DIR
+
+if command -v python3 >/dev/null 2>&1; then
+  PYTHON=python3
+elif command -v python >/dev/null 2>&1; then
+  PYTHON=python
+else
+  echo "fix-artist-tags: python3 is required" >&2
+  exit 1
+fi
+
+exec "\$PYTHON" "\$SONIC_TOOLS_DIR/fix_artist_tags.py" "\$@"
+EOF
+
+chmod +x "$BIN_DIR/get-catalog" "$BIN_DIR/sonic-cli" "$BIN_DIR/fix-artist-tags"
 
 PROFILE="$(ensure_path)"
 export PATH="$BIN_DIR:$PATH"

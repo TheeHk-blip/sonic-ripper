@@ -108,6 +108,7 @@ def probe(path):
             [FFPROBE, '-v', 'error', '-select_streams', 'a:0',
              '-show_entries', 'stream_tags:format_tags', '-of', 'json',
              str(path)],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, timeout=30)
         data = json.loads(p.stdout or '{}')
@@ -352,8 +353,15 @@ def retag_one_group(recs, cli, path):
     for rec in recs:
         cmd += ['--tag', f'{rec["key"]}={rec["new"]}']
     try:
-        p = subprocess.run(cmd, stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT, text=True, timeout=180)
+        p = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=(os.name != 'nt'),
+            text=True,
+            timeout=180,
+        )
     except Exception as exc:
         return False, f'{type(exc).__name__}: {exc}'
     if p.returncode != 0:

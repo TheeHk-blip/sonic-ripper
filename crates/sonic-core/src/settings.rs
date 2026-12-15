@@ -6,6 +6,7 @@ use tokio::fs;
 
 use crate::error::{AppError, AppResult};
 use crate::host::HostRef;
+use crate::network;
 use crate::youtube;
 
 pub const DEFAULT_BATCH_CONCURRENCY: usize = 6;
@@ -29,6 +30,12 @@ pub struct AppSettings {
     pub download_concurrency: Option<usize>,
     #[serde(default)]
     pub ytdlp_clients: Option<String>,
+    #[serde(default)]
+    pub speed_limit_kbps: Option<u64>,
+    #[serde(default)]
+    pub close_to_tray: Option<bool>,
+    #[serde(default)]
+    pub minimize_to_tray: Option<bool>,
 }
 
 static SETTINGS_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
@@ -38,15 +45,22 @@ static SETTINGS_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::M
 static MEMORY_SETTINGS: Lazy<Mutex<Option<AppSettings>>> = Lazy::new(|| Mutex::new(None));
 
 pub fn use_in_memory_settings(settings: AppSettings) {
-    *MEMORY_SETTINGS.lock().unwrap() = Some(settings);
+    *MEMORY_SETTINGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(settings);
 }
 
 pub fn clear_in_memory_settings() {
-    *MEMORY_SETTINGS.lock().unwrap() = None;
+    *MEMORY_SETTINGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn in_memory_mode() -> bool {
-    MEMORY_SETTINGS.lock().unwrap().is_some()
+    MEMORY_SETTINGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
 }
 
 pub fn settings_path(app: &HostRef) -> AppResult<PathBuf> {
@@ -54,7 +68,11 @@ pub fn settings_path(app: &HostRef) -> AppResult<PathBuf> {
 }
 
 pub async fn load_settings(app: &HostRef) -> AppResult<AppSettings> {
-    if let Some(settings) = MEMORY_SETTINGS.lock().unwrap().clone() {
+    if let Some(settings) = MEMORY_SETTINGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
         return Ok(settings);
     }
     let path = settings_path(app)?;
@@ -80,9 +98,19 @@ async fn save_settings(app: &HostRef, settings: &AppSettings) -> AppResult<()> {
     }
     let raw = serde_json::to_string_pretty(settings)
         .map_err(|e| AppError::Other(format!("Failed to serialize settings: {e}")))?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, raw).await?;
-    fs::rename(&tmp, &path).await?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), stamp));
+    if let Err(e) = fs::write(&tmp, raw).await {
+        let _ = fs::remove_file(&tmp).await;
+        return Err(AppError::from(e));
+    }
+    if let Err(e) = fs::rename(&tmp, &path).await {
+        let _ = fs::remove_file(&tmp).await;
+        return Err(AppError::from(e));
+    }
     Ok(())
 }
 
@@ -95,10 +123,13 @@ async fn update_settings(
     let before = settings.clone();
     change(&mut settings);
     if settings != before {
-        save_settings(app, &settings).await?;
-    }
-    if in_memory_mode() {
-        *MEMORY_SETTINGS.lock().unwrap() = Some(settings.clone());
+        if in_memory_mode() {
+            *MEMORY_SETTINGS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(settings.clone());
+        } else {
+            save_settings(app, &settings).await?;
+        }
     }
     Ok(settings)
 }
@@ -209,6 +240,33 @@ pub async fn set_ytdlp_clients(app: HostRef, clients: Option<String>) -> AppResu
     update_settings(&app, |s| s.ytdlp_clients = normalized).await
 }
 
+pub async fn set_speed_limit_kbps(
+    app: HostRef,
+    limit_kbps: Option<u64>,
+) -> AppResult<AppSettings> {
+    let normalized = network::normalize_speed_limit_kbps(limit_kbps);
+    let settings = update_settings(&app, |s| s.speed_limit_kbps = normalized).await?;
+    network::set_speed_limit_kbps(settings.speed_limit_kbps);
+    network::emit_network_status(&app);
+    Ok(settings)
+}
+
+pub async fn set_tray_behavior(
+    app: HostRef,
+    close_to_tray: Option<bool>,
+    minimize_to_tray: Option<bool>,
+) -> AppResult<AppSettings> {
+    update_settings(&app, |s| {
+        if let Some(v) = close_to_tray {
+            s.close_to_tray = Some(v);
+        }
+        if let Some(v) = minimize_to_tray {
+            s.minimize_to_tray = Some(v);
+        }
+    })
+    .await
+}
+
 pub async fn set_youtube_cookies(
     app: HostRef,
     cookies: Option<String>,
@@ -247,6 +305,8 @@ pub async fn sync_persisted_youtube_cookies(app: &HostRef) {
 
             youtube::set_youtube_cookies(settings.youtube_cookies);
             youtube::set_cookies_from_browser(settings.cookies_from_browser);
+            network::set_speed_limit_kbps(settings.speed_limit_kbps);
+            network::emit_network_status(app);
         }
         Err(e) => {
             crate::logger::warn(format!("[Settings] failed to load persisted cookies: {e}"));
@@ -261,9 +321,9 @@ mod tests {
     use crate::host::{BoxFuture, Host, ProcessOutput, SpawnedProcess};
     use std::fs as std_fs;
     use std::io;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     struct TestHost {
         data_dir: PathBuf,
@@ -319,7 +379,7 @@ mod tests {
 
     #[tokio::test]
     async fn unchanged_writes_are_skipped_and_memory_mode_never_touches_disk() {
-        let _test_guard = TEST_LOCK.lock().unwrap();
+        let _test_guard = TEST_LOCK.lock().await;
         clear_in_memory_settings();
         let _memory_guard = MemoryGuard;
 
@@ -348,5 +408,34 @@ mod tests {
         assert_eq!(changed.download_concurrency, Some(7));
         assert_eq!(load_settings(&memory_app).await.unwrap().download_concurrency, Some(7));
         assert!(!settings_path(&memory_app).unwrap().exists());
+    }
+
+    #[tokio::test]
+    async fn speed_limit_and_tray_settings_persist_and_normalize() {
+        let _test_guard = TEST_LOCK.lock().await;
+        clear_in_memory_settings();
+        let _memory_guard = MemoryGuard;
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_host(dir.path());
+
+        let updated = set_speed_limit_kbps(app.clone(), Some(512)).await.unwrap();
+        assert_eq!(updated.speed_limit_kbps, Some(512));
+        assert_eq!(network::speed_limit_kbps(), Some(512));
+
+        let cleared = set_speed_limit_kbps(app.clone(), Some(0)).await.unwrap();
+        assert_eq!(cleared.speed_limit_kbps, None);
+        assert_eq!(network::speed_limit_kbps(), None);
+
+        let tray = set_tray_behavior(app.clone(), Some(false), Some(true))
+            .await
+            .unwrap();
+        assert_eq!(tray.close_to_tray, Some(false));
+        assert_eq!(tray.minimize_to_tray, Some(true));
+
+        let reloaded = load_settings(&app).await.unwrap();
+        assert_eq!(reloaded.close_to_tray, Some(false));
+        assert_eq!(reloaded.minimize_to_tray, Some(true));
+        assert_eq!(reloaded.speed_limit_kbps, None);
     }
 }

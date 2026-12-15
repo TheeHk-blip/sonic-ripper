@@ -31,7 +31,7 @@ struct TauriProcessChild(Mutex<Option<TauriCommandChild>>);
 
 impl ProcessChild for TauriProcessChild {
     fn kill(&self) -> io::Result<()> {
-        let child = self.0.lock().unwrap().take();
+        let child = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
         match child {
             Some(child) => child.kill().map_err(|e| io::Error::other(e.to_string())),
             None => Ok(()),
@@ -55,6 +55,10 @@ impl Host for TauriHost {
         if event == "app-log" {
             if let (Some(level), Some(msg)) = (payload["level"].as_str(), payload["msg"].as_str()) {
                 println!("[{level}] {msg}");
+            }
+        } else if event == "network-status" {
+            if let Ok(status) = serde_json::from_value::<sonic_core::NetworkStatus>(payload.clone()) {
+                crate::tray::sync_network_status(&self.app, status);
             }
         }
         let _ = self.app.emit(event, payload);
@@ -94,6 +98,8 @@ impl Host for TauriHost {
             .spawn()
             .map_err(|e| io::Error::other(e.to_string()))?;
 
+        let child_handle = Arc::new(TauriProcessChild(Mutex::new(Some(child))));
+        let child_for_drop = child_handle.clone();
         let (tx, events) = tokio::sync::mpsc::channel(64);
         tokio::spawn(async move {
             while let Some(event) = rx.recv().await {
@@ -105,6 +111,7 @@ impl Host for TauriHost {
                     _ => continue,
                 };
                 if tx.send(mapped).await.is_err() {
+                    let _ = child_for_drop.kill();
                     break;
                 }
             }
@@ -112,7 +119,7 @@ impl Host for TauriHost {
 
         Ok(SpawnedProcess {
             events,
-            child: Arc::new(TauriProcessChild(Mutex::new(Some(child)))),
+            child: child_handle,
         })
     }
 

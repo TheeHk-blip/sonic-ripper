@@ -38,6 +38,14 @@ function describeYouTubeError(code: number | null): string {
   }
 }
 
+function safeOrigin(url: string): string | null {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
+}
+
 function YouTubeEmbedFrame({
   src,
   title,
@@ -52,7 +60,7 @@ function YouTubeEmbedFrame({
   const [attempt, setAttempt] = useState(0);
   const [blocked, setBlocked] = useState(false);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
-  const workerOrigin = new URL(src).origin;
+  const workerOrigin = safeOrigin(src);
 
   // The parent keys this component by video id, so every video gets a fresh
   // player with fresh state. Retry just remounts the iframe for the same video.
@@ -65,6 +73,7 @@ function YouTubeEmbedFrame({
 
   // Real signals from the Worker bridge
   useEffect(() => {
+    if (!workerOrigin) return;
     const onMessage = (e: MessageEvent) => {
       if (e.origin !== workerOrigin) return;
       if (e.source !== iframeRef.current?.contentWindow) return;
@@ -161,9 +170,11 @@ export default function MediaPlayer({ track, onClose }: MediaPlayerProps) {
     (track.previewUrl.includes('youtube.com') || track.previewUrl.includes('youtu.be'));
 
   const youtubeVideoId = isYouTube ? extractYouTubeId(track.previewUrl) : null;
-  const workerEmbedSrc = youtubeVideoId
-    ? `${import.meta.env.VITE_EMBED_WORKER_URL}/embed?v=${youtubeVideoId}`
-    : null;
+  const workerBaseUrl = import.meta.env.VITE_EMBED_WORKER_URL;
+  const workerEmbedSrc =
+    youtubeVideoId && workerBaseUrl && safeOrigin(workerBaseUrl)
+      ? `${workerBaseUrl.replace(/\/+$/, '')}/embed?v=${youtubeVideoId}`
+      : null;
 
   const handleClose = () => {
     if (audioRef.current) {

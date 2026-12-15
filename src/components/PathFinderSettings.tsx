@@ -16,45 +16,68 @@ export function SpotifyPathfinderSettings() {
   const [loaded, setLoaded] = useState(false);
 
   useEffect(() => {
+    let active = true;
     (async () => {
-      const [currentToken, currentPlaylistHash, currentAlbumHash] = await Promise.all([
-        invoke<string | null>('get_spotify_client_token_cmd'),
-        invoke<string>('get_pathfinder_hash_cmd'),
-        invoke<string>('get_album_hash_cmd'),
-      ]);
-      clientToken.setValue(currentToken ?? '');
-      clientToken.setSaved(currentToken ?? '');
-      playlistHash.setValue(currentPlaylistHash);
-      playlistHash.setSaved(currentPlaylistHash);
-      albumHash.setValue(currentAlbumHash);
-      albumHash.setSaved(currentAlbumHash);
-      setLoaded(true);
+      try {
+        const [currentToken, currentPlaylistHash, currentAlbumHash] = await Promise.all([
+          invoke<string | null>('get_spotify_client_token_cmd'),
+          invoke<string | null>('get_pathfinder_hash_cmd'),
+          invoke<string | null>('get_album_hash_cmd'),
+        ]);
+        if (!active) return;
+        clientToken.setValue(currentToken ?? '');
+        clientToken.setSaved(currentToken ?? '');
+        playlistHash.setValue(currentPlaylistHash ?? '');
+        playlistHash.setSaved(currentPlaylistHash ?? '');
+        albumHash.setValue(currentAlbumHash ?? '');
+        albumHash.setSaved(currentAlbumHash ?? '');
+      } catch (err) {
+        if (active) setStatus(`Failed to load Pathfinder settings: ${String(err)}`);
+      } finally {
+        if (active) setLoaded(true);
+      }
     })();
+    return () => {
+      active = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   async function applyClientToken() {
-    await invoke('set_spotify_client_token_cmd', { token: clientToken.value });
-    clientToken.setSaved(clientToken.value);
-    setStatus('Client token updated.');
+    const val = clientToken.value;
+    try {
+      await invoke('set_spotify_client_token_cmd', { token: val });
+      clientToken.setSaved(val);
+      setStatus('Client token updated.');
+    } catch (err) {
+      setStatus(`Failed to update client token: ${String(err)}`);
+    }
   }
 
   async function applyPlaylistHash() {
-    await invoke('set_pathfinder_hash_cmd', { hash: playlistHash.value });
-    const effective = await invoke<string>('get_pathfinder_hash_cmd');
-    playlistHash.setValue(effective);
-    playlistHash.setSaved(effective);
-    setStatus(
-      playlistHash.value.trim() ? 'Playlist hash override set.' : 'Playlist hash reset to default.'
-    );
+    const val = playlistHash.value;
+    try {
+      await invoke('set_pathfinder_hash_cmd', { hash: val });
+      const effective = (await invoke<string | null>('get_pathfinder_hash_cmd')) ?? '';
+      playlistHash.setValue(effective);
+      playlistHash.setSaved(effective);
+      setStatus(val.trim() ? 'Playlist hash override set.' : 'Playlist hash reset to default.');
+    } catch (err) {
+      setStatus(`Failed to update playlist hash: ${String(err)}`);
+    }
   }
 
   async function applyAlbumHash() {
-    await invoke('set_album_hash_cmd', { hash: albumHash.value });
-    const effective = await invoke<string>('get_album_hash_cmd');
-    albumHash.setValue(effective);
-    albumHash.setSaved(effective);
-    setStatus(albumHash.value.trim() ? 'Album hash override set.' : 'Album hash reset to default.');
+    const val = albumHash.value;
+    try {
+      await invoke('set_album_hash_cmd', { hash: val });
+      const effective = (await invoke<string | null>('get_album_hash_cmd')) ?? '';
+      albumHash.setValue(effective);
+      albumHash.setSaved(effective);
+      setStatus(val.trim() ? 'Album hash override set.' : 'Album hash reset to default.');
+    } catch (err) {
+      setStatus(`Failed to update album hash: ${String(err)}`);
+    }
   }
 
   if (!loaded) return <p>Loading current settings…</p>;

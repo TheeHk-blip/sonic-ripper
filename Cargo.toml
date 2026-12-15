@@ -6,5 +6,5 @@ members = ["src-tauri", "crates/sonic-core", "crates/sonic-cli"]
 default-members = ["crates/sonic-cli"]
 
 [workspace.package]
-version = "1.0.7"
+version = "1.0.8"
 edition = "2021"

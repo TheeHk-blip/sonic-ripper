@@ -61,12 +61,20 @@ class SelectionStateTest(unittest.TestCase):
     def test_render_shows_marks_and_selection_count(self):
         self.state.handle('n')
         lines = picker.render(self.state, width=60, height=12)
-        self.assertIn('0/3 selected', lines[1])
+        self.assertIn('0/3 selected', lines[0])
         self.assertTrue(any('[ ] ALBUM Burnin' in line for line in lines))
         self.state.handle('space')
         lines = picker.render(self.state, width=60, height=12)
-        self.assertIn('1/3 selected', lines[1])
+        self.assertIn('1/3 selected', lines[0])
         self.assertTrue(any('[✓] ALBUM Burnin' in line for line in lines))
+
+    def test_render_fits_within_terminal_height_when_scrolled(self):
+        choices = [picker.Choice(f'ALBUM {i}', ('album', i)) for i in range(25)]
+        state = picker.SelectionState(choices, title='Select')
+        state.index = 12
+        lines = picker.render(state, width=60, height=12)
+        # 3 static header lines are printed once before the render loop.
+        self.assertLessEqual(len(lines) + 3, 12)
 
 
 class RunModeTest(unittest.TestCase):

@@ -29,20 +29,48 @@ static OG_TITLE_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r#"(?i)<meta\s+property=["']og:title["']\s+content=["']([^"']+)["']"#).unwrap()
 });
 
-pub fn looks_like_spotify_link(input: &str) -> bool {
-    URI_RE.is_match(input)
-        || URL_RE.is_match(input)
-        || input.contains("spotify.link")
-        || input.contains("spoti.fi")
+fn is_short_spotify_url(input: &str) -> bool {
+    reqwest::Url::parse(input.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|h| h == "spotify.link" || h == "spoti.fi")
 }
 
-fn decode_html(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&#x27;", "'")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
+pub fn looks_like_spotify_link(input: &str) -> bool {
+    URI_RE.is_match(input) || URL_RE.is_match(input) || is_short_spotify_url(input)
+}
+
+pub(crate) fn decode_html(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        let matched = [
+            ("&amp;", "&"),
+            ("&quot;", "\""),
+            ("&#x27;", "'"),
+            ("&#39;", "'"),
+            ("&#x2F;", "/"),
+            ("&apos;", "'"),
+            ("&lt;", "<"),
+            ("&gt;", ">"),
+        ]
+        .iter()
+        .find(|(pat, _)| after.starts_with(pat));
+        if let Some((pat, rep)) = matched {
+            out.push_str(rep);
+            rest = &after[pat.len()..];
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn extract_release_year(entity: &Value) -> Option<String> {
@@ -504,7 +532,10 @@ fn extract_access_token(next_data: &Value) -> Option<String> {
 }
 
 // Full ordered track IDs for a playlist via spclient (no 100-track cap).
-async fn fetch_playlist_track_ids_spclient(playlist_id: &str, token: &str) -> Option<Vec<String>> {
+async fn fetch_playlist_track_ids_spclient(
+    playlist_id: &str,
+    token: &str,
+) -> Option<Vec<Option<String>>> {
     let c = http::client();
     let url = format!("https://spclient.wg.spotify.com/playlist/v2/playlist/{playlist_id}");
     let res = c
@@ -524,15 +555,17 @@ async fn fetch_playlist_track_ids_spclient(playlist_id: &str, token: &str) -> Op
     let data: Value = res.json().await.ok()?;
     let items = data.pointer("/contents/items")?.as_array()?;
     let mut ids = Vec::with_capacity(items.len());
+    let mut has_any = false;
     for item in items {
         let uri = item.get("uri").and_then(|v| v.as_str()).unwrap_or("");
-        if let Some(id) = uri.strip_prefix("spotify:track:") {
-            if !id.is_empty() {
-                ids.push(id.to_string());
-            }
+        if let Some(id) = uri.strip_prefix("spotify:track:").filter(|id| !id.is_empty()) {
+            ids.push(Some(id.to_string()));
+            has_any = true;
+        } else {
+            ids.push(None);
         }
     }
-    if ids.is_empty() {
+    if !has_any {
         None
     } else {
         Some(ids)
@@ -565,14 +598,28 @@ fn load_pathfinder_config() -> PathfinderConfig {
 
 fn save_pathfinder_config(cfg: &PathfinderConfig) {
     let Some(path) = pathfinder_config_path() else {
-        logger::warn(format!(
-            "[Spotify Scraper] couldn't resolve config dir — settings won't persist"
-        ));
+        logger::warn(
+            "[Spotify Scraper] couldn't resolve config dir — settings won't persist".to_string(),
+        );
         return;
     };
     match serde_json::to_string_pretty(cfg) {
         Ok(json) => {
-            if let Err(e) = std::fs::write(&path, json) {
+            use std::io::Write;
+            let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let res = opts
+                .open(&tmp)
+                .and_then(|mut f| f.write_all(json.as_bytes()))
+                .and_then(|()| std::fs::rename(&tmp, &path));
+            if let Err(e) = res {
+                let _ = std::fs::remove_file(&tmp);
                 logger::warn(format!(
                     "[Spotify Scraper] failed writing {}: {e}",
                     path.display()
@@ -590,7 +637,7 @@ static PATHFINDER_CONFIG: Lazy<std::sync::Mutex<PathfinderConfig>> =
 
 pub fn set_pathfinder_hash(hash: String) {
     let trimmed = hash.trim().to_string();
-    let mut guard = PATHFINDER_CONFIG.lock().unwrap();
+    let mut guard = PATHFINDER_CONFIG.lock().unwrap_or_else(|e| e.into_inner());
     guard.pathfinder_hash = if trimmed.is_empty() {
         None
     } else {
@@ -600,12 +647,16 @@ pub fn set_pathfinder_hash(hash: String) {
 }
 
 pub fn pathfinder_hash() -> Option<String> {
-    PATHFINDER_CONFIG.lock().unwrap().pathfinder_hash.clone()
+    PATHFINDER_CONFIG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pathfinder_hash
+        .clone()
 }
 
 pub fn set_get_album_hash(hash: String) {
     let trimmed = hash.trim().to_string();
-    let mut guard = PATHFINDER_CONFIG.lock().unwrap();
+    let mut guard = PATHFINDER_CONFIG.lock().unwrap_or_else(|e| e.into_inner());
     guard.get_album_hash = if trimmed.is_empty() {
         None
     } else {
@@ -615,12 +666,16 @@ pub fn set_get_album_hash(hash: String) {
 }
 
 pub fn get_album_hash() -> Option<String> {
-    PATHFINDER_CONFIG.lock().unwrap().get_album_hash.clone()
+    PATHFINDER_CONFIG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_album_hash
+        .clone()
 }
 
 pub fn set_spotify_client_token(token: String) {
     let trimmed = token.trim().to_string();
-    let mut guard = PATHFINDER_CONFIG.lock().unwrap();
+    let mut guard = PATHFINDER_CONFIG.lock().unwrap_or_else(|e| e.into_inner());
     guard.client_token = if trimmed.is_empty() {
         None
     } else {
@@ -630,7 +685,11 @@ pub fn set_spotify_client_token(token: String) {
 }
 
 pub fn spotify_client_token() -> Option<String> {
-    PATHFINDER_CONFIG.lock().unwrap().client_token.clone()
+    PATHFINDER_CONFIG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .client_token
+        .clone()
 }
 
 async fn fetch_pathfinder_playlist_page(
@@ -690,6 +749,7 @@ async fn fetch_pathfinder_playlist_page(
 
 struct PathfinderPage {
     total_count: u32,
+    raw_items_len: usize,
     tracks: Vec<ScrapedTrackItem>,
 }
 
@@ -700,6 +760,7 @@ fn parse_pathfinder_playlist_page(page: &Value) -> Option<PathfinderPage> {
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as u32;
     let items = content.get("items")?.as_array()?;
+    let raw_items_len = items.len();
 
     let mut tracks = Vec::with_capacity(items.len());
     for item in items {
@@ -742,6 +803,7 @@ fn parse_pathfinder_playlist_page(page: &Value) -> Option<PathfinderPage> {
 
     Some(PathfinderPage {
         total_count,
+        raw_items_len,
         tracks,
     })
 }
@@ -756,15 +818,19 @@ async fn resolve_playlist_via_pathfinder(
     let mut offset = 0u32;
 
     for page_num in 0..PATHFINDER_MAX_PAGES {
-        let page = fetch_pathfinder_playlist_page(
+        let Some(page) = fetch_pathfinder_playlist_page(
             &playlist_uri,
             offset,
             PATHFINDER_PAGE_SIZE,
             access_token,
             client_token,
         )
-        .await?;
-        let parsed = parse_pathfinder_playlist_page(&page)?;
+        .await else {
+            break;
+        };
+        let Some(parsed) = parse_pathfinder_playlist_page(&page) else {
+            break;
+        };
 
         let got = parsed.tracks.len() as u32;
         tracks.extend(parsed.tracks);
@@ -776,7 +842,7 @@ async fn resolve_playlist_via_pathfinder(
             parsed.total_count
         ));
 
-        if offset >= parsed.total_count || got == 0 {
+        if offset >= parsed.total_count || parsed.raw_items_len == 0 {
             break;
         }
     }
@@ -1047,7 +1113,7 @@ pub async fn scrape_spotify(input: &str) -> AppResult<Option<ScrapedResult>> {
 async fn scrape_spotify_url(input_url: &str) -> AppResult<Option<ScrapedResult>> {
     let mut url = input_url.trim().to_string();
 
-    if url.contains("spotify.link") || url.contains("spoti.fi") {
+    if is_short_spotify_url(&url) {
         let c = http::client();
         if let Ok(res) = c.head(&url).send().await {
             url = res.url().to_string();
@@ -1141,23 +1207,26 @@ async fn scrape_spotify_url(input_url: &str) -> AppResult<Option<ScrapedResult>>
                         }
                     }
                     (None, _) => {
-                        logger::info(format!(
+                        logger::info(
                             "[Spotify Scraper] pathfinder skipped: no anon access token extracted \
                              from embed page __NEXT_DATA__ — falling back to embed path"
-                        ));
+                                .to_string(),
+                        );
                     }
                     (_, None) => {
-                        logger::info(format!(
+                        logger::info(
                             "[Spotify Scraper] pathfinder skipped: no client token set — \
                              falling back to embed path"
-                        ));
+                                .to_string(),
+                        );
                     }
                 }
             } else {
-                logger::info(format!(
+                logger::info(
                     "[Spotify Scraper] pathfinder skipped: no album id found on track entity \
                      (tried /album/uri, /album/id) — falling back to embed path"
-                ));
+                        .to_string(),
+                );
             }
         }
 
@@ -1188,10 +1257,11 @@ async fn scrape_spotify_url(input_url: &str) -> AppResult<Option<ScrapedResult>>
 
         // Cover-only fallback: album and year aren't recoverable from the full page
         // (no __NEXT_DATA__, no og:description on it, confirmed by direct testing),
+        let canonical_page_url = format!("https://open.spotify.com/{entity_type}/{entity_id}");
         let cover_url = if entity_cover.is_some() {
             entity_cover
         } else {
-            fetch_track_page_fallback(&url).await.cover_url
+            fetch_track_page_fallback(&canonical_page_url).await.cover_url
         };
 
         // Left blank rather than guessed: Spotify's embed schema doesn't carry album
@@ -1256,24 +1326,27 @@ async fn scrape_spotify_url(input_url: &str) -> AppResult<Option<ScrapedResult>>
                         }));
                     }
                     None => {
-                        logger::info(format!(
+                        logger::info(
                             "[Spotify Scraper] pathfinder fetchPlaylist unavailable/failed — \
                              falling back to embed+spclient path"
-                        ));
+                                .to_string(),
+                        );
                     }
                 }
             }
             (None, _) => {
-                logger::info(format!(
+                logger::info(
                     "[Spotify Scraper] pathfinder skipped: no anon access token extracted \
                      from embed page __NEXT_DATA__ — falling back to embed+spclient path"
-                ));
+                        .to_string(),
+                );
             }
             (_, None) => {
-                logger::info(format!(
+                logger::info(
                     "[Spotify Scraper] pathfinder skipped: no client token set (paste one in \
                      from devtools) — falling back to embed+spclient path"
-                ));
+                        .to_string(),
+                );
             }
         }
     }
@@ -1300,24 +1373,27 @@ async fn scrape_spotify_url(input_url: &str) -> AppResult<Option<ScrapedResult>>
                         }));
                     }
                     None => {
-                        logger::info(format!(
+                        logger::info(
                             "[Spotify Scraper] pathfinder getAlbum unavailable/failed — \
                              falling back to embed+page-fallback path"
-                        ));
+                                .to_string(),
+                        );
                     }
                 }
             }
             (None, _) => {
-                logger::info(format!(
+                logger::info(
                     "[Spotify Scraper] pathfinder skipped: no anon access token extracted \
                      from embed page __NEXT_DATA__ — falling back to embed+page-fallback path"
-                ));
+                        .to_string(),
+                );
             }
             (_, None) => {
-                logger::info(format!(
+                logger::info(
                     "[Spotify Scraper] pathfinder skipped: no client token set — \
                      falling back to embed+page-fallback path"
-                ));
+                        .to_string(),
+                );
             }
         }
     }
@@ -1329,10 +1405,11 @@ async fn scrape_spotify_url(input_url: &str) -> AppResult<Option<ScrapedResult>>
         .unwrap_or_default();
     let playlist_level_year = resolve_album_year(entity, &entity_type, &entity_id).await;
 
+    let canonical_page_url = format!("https://open.spotify.com/{entity_type}/{entity_id}");
     // Shared cover — largest from coverArt / visualIdentity, else og:image
     let entity_cover_url = match best_cover_url(entity) {
         Some(u) => Some(u),
-        None => fetch_page_og_image(&url).await,
+        None => fetch_page_og_image(&canonical_page_url).await,
     };
 
     if raw_tracks.is_empty() {
@@ -1412,15 +1489,17 @@ async fn scrape_spotify_url(input_url: &str) -> AppResult<Option<ScrapedResult>>
         track_ids.push(track_id);
     }
 
-    if let Some(token) = anon_access_token.as_deref() {
-        if let Some(all_ids) = fetch_playlist_track_ids_spclient(&entity_id, token).await {
-            if all_ids.len() > track_ids.len() {
-                logger::info(format!(
-                    "[Spotify Scraper] Embed had {} tracks; spclient reports {} — resolving all of them",
-                    track_ids.len(),
-                    all_ids.len()
-                ));
-                track_ids = all_ids.into_iter().map(Some).collect();
+    if entity_type == "playlist" {
+        if let Some(token) = anon_access_token.as_deref() {
+            if let Some(all_ids) = fetch_playlist_track_ids_spclient(&entity_id, token).await {
+                if all_ids.len() > track_ids.len() {
+                    logger::info(format!(
+                        "[Spotify Scraper] Embed had {} tracks; spclient reports {} — resolving all of them",
+                        track_ids.len(),
+                        all_ids.len()
+                    ));
+                    track_ids = all_ids;
+                }
             }
         }
     }
@@ -1606,5 +1685,16 @@ mod tests {
             best_cover_url(&entity),
             Some("https://example.com/only.jpg".to_string())
         );
+    }
+
+    #[test]
+    fn decode_html_does_not_double_unescape() {
+        assert_eq!(decode_html("&amp;quot;test&#39;s&amp;amp;"), "&quot;test's&amp;");
+    }
+
+    #[test]
+    fn looks_like_spotify_link_checks_host_for_short_urls() {
+        assert!(looks_like_spotify_link("https://spotify.link/abc123"));
+        assert!(!looks_like_spotify_link("https://evil.example/?next=spotify.link"));
     }
 }

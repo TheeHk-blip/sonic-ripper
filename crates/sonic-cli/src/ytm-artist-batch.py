@@ -46,7 +46,7 @@ BAD = ('tribute', 'karaoke', 'remix', 'mixed', 'dj ', 'mix ', 'covers',
        'the complete', 'ultimate', 'definitive')
 AUDIO_EXTS = ('opus', 'mp3', 'flac', 'm4a', 'wav', 'ogg', 'mp4', 'webm', 'mkv')
 TAG_FIELDS = ('title', 'date', 'release_type', 'musicbrainz_albumtype',
-              'explicit', 'itunesadvisory')
+              'explicit', 'itunesadvisory', 'artist')
 RETAG_WORKERS = 4
 # YTM serves Opus-in-WebM around 300 kbit/s. Flat playlist durations times this
 # give a good pre-download total without a per-track metadata call.
@@ -64,14 +64,15 @@ RETAG_CONFIG_DIR = None
 DISPLAY = None
 ABORT = threading.Event()
 CHILD_PROCS = set()
-_CHILD_LOCK = threading.Lock()
+_CHILD_LOCK = threading.RLock()
 TEMP_DIRS = set()
-_TEMP_LOCK = threading.Lock()
+_TEMP_LOCK = threading.RLock()
 STATE_LOCK = threading.RLock()
 RUN_CONTEXT = threading.local()
 # One ffprobe JSON per file per run replaces a separate process for every tag
 # lookup. The (size, mtime_ns) signature invalidates it after a download/retag.
 TAG_CACHE = {}
+TAG_CACHE_LOCK = threading.Lock()
 
 
 def log(text='', flush=True):
@@ -79,7 +80,11 @@ def log(text='', flush=True):
 
 
 def audio_files(folder):
-    return sorted(f for f in folder.iterdir()
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return []
+    return sorted(f for f in entries
                   if f.is_file() and f.suffix.lower().lstrip('.') in AUDIO_EXTS)
 
 
@@ -527,6 +532,11 @@ def install_signal_handlers(args):
         if detached_slug:
             remove_detached_pidfile(detached_slug, signal_run_id,
                                     signal_state_dir)
+        if DISPLAY is not None and signum != signal.SIGINT:
+            try:
+                DISPLAY.close()
+            except Exception:
+                pass
         if signum == signal.SIGINT:
             raise KeyboardInterrupt
         os._exit(128 + signum)
@@ -1044,6 +1054,19 @@ def run(cmd, timeout=60, env=None, monitor=None, progress_key=None):
             if monitor is None:
                 out, err = proc.communicate(timeout=timeout)
             else:
+                out_chunks, err_chunks = [], []
+
+                def _drain(pipe, dest):
+                    try:
+                        for chunk in iter(lambda: pipe.read(8192), ''):
+                            dest.append(chunk)
+                    except (OSError, ValueError):
+                        pass
+
+                t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+                t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+                t_out.start()
+                t_err.start()
                 next_sample = time.monotonic()
                 while proc.poll() is None:
                     if ABORT.is_set():
@@ -1060,7 +1083,15 @@ def run(cmd, timeout=60, env=None, monitor=None, progress_key=None):
                         proc.wait(timeout=0.25)
                     except subprocess.TimeoutExpired:
                         pass
-                out, err = proc.communicate()
+                t_out.join(timeout=5)
+                t_err.join(timeout=5)
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+                out, err = ''.join(out_chunks), ''.join(err_chunks)
         except BaseException:
             kill_proc_group(proc)
             try:
@@ -1149,7 +1180,8 @@ def file_tags(path):
         return {}
     signature = (st.st_size, st.st_mtime_ns)
     key = str(path)
-    cached = TAG_CACHE.get(key)
+    with TAG_CACHE_LOCK:
+        cached = TAG_CACHE.get(key)
     if cached and cached[0] == signature:
         return cached[1]
 
@@ -1175,7 +1207,8 @@ def file_tags(path):
         if key_name in TAG_FIELDS and value and key_name not in tags:
             tags[key_name] = str(value)
 
-    TAG_CACHE[key] = (signature, tags)
+    with TAG_CACHE_LOCK:
+        TAG_CACHE[key] = (signature, tags)
     return tags
 
 
@@ -1206,6 +1239,61 @@ def performer_hint_flags(names):
             seen.add(key)
             flags.append(f'--performer-hint={name}')
     return flags
+
+
+def ytm_credit_flags(names):
+    """Hidden sonic-cli flags for YTM-credited co-artists (dropped if producer/label)."""
+    flags = []
+    seen = set()
+    for name in names:
+        key = norm(name)
+        if key and key not in seen:
+            seen.add(key)
+            flags.append(f'--ytm-credit={name}')
+    return flags
+
+
+_TITLE_FEAT_RE = re.compile(
+    r'[\(\[]\s*(?:feat|ft|featuring|with)\.?\s+([^\)\]]+)[\)\]]|'
+    r'\b(?:feat|ft|featuring)\.?\s+(.+)$',
+    re.IGNORECASE,
+)
+
+
+def featured_artists_from_title(title):
+    """Extract featured artist names from `(feat. X)` / `(with X)` in a title."""
+    m = _TITLE_FEAT_RE.search(title or '')
+    if not m:
+        return []
+    raw = m.group(1) or m.group(2) or ''
+    parts = re.split(r'\s*(?:,|&|\+|\band\b|\bx\b)\s*', raw, flags=re.IGNORECASE)
+    out = []
+    for part in parts:
+        clean = part.strip(' .)]').strip()
+        if clean:
+            out.append(clean)
+    return out
+
+
+def credited_artists_for_track(artist_value, title=None):
+    """Return (comma_joined_str, artist_list) with only primary + featured artists."""
+    names = []
+    seen = set()
+
+    def add(name):
+        clean = str(name or '').strip()
+        key = clean.casefold()
+        if (not clean or key in ytm_index._PLACEHOLDER_ARTISTS
+                or key in seen):
+            return
+        seen.add(key)
+        names.append(clean)
+
+    for part in ytm_index._split_unlinked_artists(artist_value or ''):
+        add(part)
+    for feat in featured_artists_from_title(title):
+        add(feat)
+    return ', '.join(names), names
 
 
 def exclude_track_flags(video_ids):
@@ -1326,7 +1414,8 @@ def retag(path, updates):
         cmd += ['--config-dir', str(RETAG_CONFIG_DIR)]
     cmd += ['--tag-file', str(path)] + tag_flags(updates)
     p = run(cmd, timeout=180)
-    TAG_CACHE.pop(str(path), None)
+    with TAG_CACHE_LOCK:
+        TAG_CACHE.pop(str(path), None)
     if p.returncode != 0:
         log(f'    retag failed: {path.name}: '
               f'{(p.stderr or p.stdout).strip()[-200:]}', flush=True)
@@ -1621,13 +1710,14 @@ def index_single(index, artist, title):
     video = (index.get('videos') or {}).get(vid) or {}
     return (f'https://music.youtube.com/watch?v={vid}',
             {'title': hit.get('title') or title,
-             'artist': hit.get('artist') or artist,
+             'artist': video.get('artist') or hit.get('artist') or artist,
              'playlist': hit.get('playlistId') or '',
              'date': hit.get('year') or '',
              'video_id': vid,
              'explicit': video.get('explicit'),
              'type': video.get('type') or 'single',
-             'release': video.get('release') or ''})
+             'release': video.get('release') or '',
+             'from_index': True})
 
 
 def album_index_key(title, artist):
@@ -1646,9 +1736,27 @@ def index_album(index, ytdlp, artist, title, year):
         return None
     key = album_index_key(title, artist)
     entry = index.get('albums', {}).get(key)
-    if not entry or not entry.get('playlistId'):
+    if not entry:
         return None
-    info = {'playlist_id': entry['playlistId'],
+    playlist_id = entry.get('playlistId')
+    titles = []
+    if not playlist_id and entry.get('browseId'):
+        # A cached index built without valid cookies can have the exact
+        # release browse ID but no playlist ID. Recover it from the release
+        # page instead of falling back to an unrelated YTM search.
+        try:
+            release = ytm_index.album_playlist(entry['browseId'])
+        except (ytm_index.YtmError, OSError, ValueError):
+            release = None
+        if release:
+            playlist_id = release.get('playlist')
+            titles = release.get('titles') or []
+            entry['playlistId'] = playlist_id
+            if not entry.get('videoId') and release.get('video_ids'):
+                entry['videoId'] = release['video_ids'][0]
+    if not playlist_id:
+        return None
+    info = {'playlist_id': playlist_id,
             'playlist': entry.get('title') or title,
             'album': entry.get('title') or title,
             'date': entry.get('year') or '',
@@ -1657,7 +1765,7 @@ def index_album(index, ytdlp, artist, title, year):
             'type': entry.get('type') or 'album',
             'explicit': entry.get('explicit'),
             'release_key': key,
-            'tracks': 0, 'titles': []}
+            'tracks': len(titles), 'titles': titles}
     return info
 
 
@@ -1979,7 +2087,7 @@ def explicit_variant(index, title, explicit):
         if ytm_index.normkey(rec.get('title')) == base and 'explicit' in rec:
             flags.add(bool(rec['explicit']))
     if True in flags and False in flags:
-        return '(Explicit)' if explicit else '(Clean)'
+        return 'Explicit' if explicit else 'Clean'
     return ''
 
 
@@ -2059,8 +2167,15 @@ def sanitize(s):
 
 def load_state(path):
     if path.exists():
-        with open(path, encoding='utf-8') as fh:
-            return json.load(fh)
+        try:
+            with open(path, encoding='utf-8') as fh:
+                return json.load(fh)
+        except (ValueError, OSError):
+            backup = path.with_suffix('.json.corrupt')
+            try:
+                os.replace(path, backup)
+            except OSError:
+                pass
     return {'albums': {}, 'singles': {}}
 
 
@@ -2076,7 +2191,17 @@ def save_state(path, state):
 # ---------------- main ----------------
 
 def slug(s):
-    return re.sub(r'[^a-z0-9]+', '-', s.casefold()).strip('-')
+    lower = (s or '').casefold()
+    ascii_slug = re.sub(r'[^a-z0-9]+', '-', lower).strip('-')
+    if ascii_slug:
+        return ascii_slug
+    trimmed = lower.strip()
+    if not trimmed:
+        return 'unknown'
+    h = 0xcbf29ce484222325
+    for b in trimmed.encode('utf-8'):
+        h = ((h ^ b) * 0x100000001b3) & 0xffffffffffffffff
+    return f'artist-{h:016x}'
 
 
 def normalize_album_args(argv):
@@ -2571,6 +2696,8 @@ Foreground and concurrency:
     args = ap.parse_args()
     RETAG_CLI = args.cli
     RETAG_CONFIG_DIR = args.config_dir
+    if args.cookies and args.cookies != DEFAULT_COOKIES:
+        ytm_index.COOKIE_FILE = Path(args.cookies).expanduser()
     if args.cancel is not None:
         state_dir = Path(args.state).parent if args.state else None
         ok = cancel_catalog_session(args.cancel, state_dir=state_dir)
@@ -2958,7 +3085,8 @@ def run_artist(args, artist, song_titles, album_titles):
             log(f'ALBUM [{st}] {year} {title}')
         for s in singles:
             title = s['title']
-            rec = state['singles'].get(title, {})
+            with STATE_LOCK:
+                rec = copy.deepcopy(state['singles'].get(title, {}))
             st = rec.get('status', 'pending')
             if st.startswith('skipped-ep-track'):
                 st = 'ep-track'
@@ -2999,6 +3127,8 @@ def run_artist(args, artist, song_titles, album_titles):
         if (artist_index and
                 (artist_index.get('artist') or '').casefold() != args.artist.casefold()):
             artist_index = None
+    incomplete_release_keys = (ytm_index.missing_playlist_keys(artist_index)
+                               if artist_index else [])
     # Reuse a cached channel even when the index itself is stale. Passing the
     # loaded index avoids a second file read on the normal cached path.
     cached_channel = cached_channel_id(index_path, artist_index)
@@ -3015,6 +3145,7 @@ def run_artist(args, artist, song_titles, album_titles):
         log('artist index disabled (--no-artist-index)', flush=True)
     else:
         needs_rebuild = (args.refresh_index or artist_index is None or
+                         bool(incomplete_release_keys) or
                          bool(channel_id and artist_index and
                               artist_index.get('channelBrowseId') != channel_id))
         if args.selected_albums is not None:
@@ -3023,10 +3154,19 @@ def run_artist(args, artist, song_titles, album_titles):
             if artist_index:
                 log(f'artist index loaded from cache for membership checks: '
                     f'{index_path}', flush=True)
+                warning = ytm_index.release_id_warning(artist_index)
+                if warning:
+                    log(f'warning: {warning}', flush=True)
             else:
                 log('artist index unavailable; using the selected playlist IDs '
                     'directly', flush=True)
         elif needs_rebuild:
+            if not args.retag:
+                ytm_index.require_authenticated_cookies(args.cookies)
+            if incomplete_release_keys and not args.refresh_index:
+                log(f'artist index is incomplete ({len(incomplete_release_keys)} '
+                    'release(s) have no playlist ID); rebuilding it with the '
+                    'current cookies', flush=True)
             started = time.monotonic()
             try:
                 artist_index = ytm_index.build(args.artist, note=log,
@@ -3035,6 +3175,8 @@ def run_artist(args, artist, song_titles, album_titles):
                 log(f'artist index built in {time.monotonic() - started:.1f}s: '
                       f'{index_path}', flush=True)
             except Exception as exc:
+                if use_index_catalog:
+                    raise
                 artist_index = None
                 log(f'artist index unavailable ({exc}); '
                       'Wikipedia entries without an index will be skipped', flush=True)
@@ -3044,6 +3186,9 @@ def run_artist(args, artist, song_titles, album_titles):
                 log(f'index includes YTM channel '
                     f'{artist_index["channelBrowseId"]} '
                     f'({artist_index.get("channelName") or ""})', flush=True)
+            warning = ytm_index.release_id_warning(artist_index)
+            if warning:
+                log(f'warning: {warning}', flush=True)
     # The build path already saved; membership/dedupe may mutate the loaded
     # index later. Compare against this snapshot to skip a redundant rewrite.
     saved_index_signature = index_signature(artist_index)
@@ -3288,10 +3433,12 @@ def run_artist(args, artist, song_titles, album_titles):
             exclude_ids = album_exclusions.get(release_key) or []
             exclude_set = set(exclude_ids)
             if exclude_ids:
-                owner = (owners.get(
-                    (excluded_members.get(release_key) or [{}])[0].get('ownerKey')
-                ) or {})
+                first_ex = (excluded_members.get(release_key) or [{}])[0]
+                owner = owners.get(first_ex.get('ownerKey')) or {}
+                owner_release_key = owner.get('key')
                 kept_in = owner.get('title') or 'an earlier release or library folder'
+                if owner_release_key and owner_release_key not in album_keys:
+                    kept_in = f'{kept_in} (already on disk; not selected in this run)'
                 log(f'    flat dedupe: skip {len(exclude_ids)} track(s) already '
                     f'kept in {kept_in}', flush=True)
             display_artist = (artist_index or {}).get('artistName') or args.artist
@@ -3305,14 +3452,25 @@ def run_artist(args, artist, song_titles, album_titles):
             updates = album_updates(rtype, year, fallback)
             flags = tag_flags(updates)
             hints = performer_hint_flags([display_artist, args.artist])
+            ytm_credit_names = []
+            videos_map = (artist_index or {}).get('videos') or {}
             for member in members:
-                if member.get('videoId') in exclude_set:
+                vid = member.get('videoId')
+                if vid in exclude_set:
                     continue
-                if member.get('explicit') is None:
+                key = vid or member.get('title')
+                if not key:
                     continue
-                key = member.get('videoId') or member.get('title')
-                if key:
+                if member.get('explicit') is not None:
                     flags += track_tag_flags(key, explicit_updates(member['explicit']))
+                member_artist = (member.get('artist')
+                                 or (videos_map.get(vid) or {}).get('artist')
+                                 or '')
+                if member_artist:
+                    _credited_str, credited_list = credited_artists_for_track(
+                        member_artist, member.get('title'))
+                    ytm_credit_names.extend(credited_list)
+            hints += ytm_credit_flags(ytm_credit_names)
             work = album_root / f'.download-{uuid.uuid4().hex}'
             work.mkdir()
             register_temp_dir(work)
@@ -3353,7 +3511,14 @@ def run_artist(args, artist, song_titles, album_titles):
                 match = next((f for f in created if album_key(f.name, args.artist) == want), None)
                 chosen = match or (created[0] if len(created) == 1 else sorted(created)[0])
                 final = album_root / chosen.name
-                chosen.rename(final)
+                try:
+                    chosen.rename(final)
+                except OSError:
+                    final.mkdir(parents=True, exist_ok=True)
+                    for item in audio_files(chosen):
+                        dest_item = final / item.name
+                        if not dest_item.exists():
+                            item.rename(dest_item)
                 fixed = fix_year(album_root, final, year, title)
                 rec.update(status='downloaded', type=rtype, playlist=best['id'],
                            folder=fixed.relative_to(root).as_posix())
@@ -3423,7 +3588,8 @@ def run_artist(args, artist, song_titles, album_titles):
                 log(f'[{i}/{len(singles)}] SKIP not in YTM index: {title}',
                     flush=True)
                 return
-            rec = state['singles'].get(title, {})
+            with STATE_LOCK:
+                rec = copy.deepcopy(state['singles'].get(title, {}))
             if not rec.get('url'):
                 url, meta = index_single(artist_index, args.artist, title) or (None, {})
                 if not url:
@@ -3484,25 +3650,45 @@ def run_artist(args, artist, song_titles, album_titles):
 
             single_size = int(rec.get('bytes') or DEFAULT_SINGLE_BYTES)
             PROGRESS.set_weight(title, single_size)
-            artist = (meta.get('artist') or
-                      (artist_index or {}).get('artistName') or args.artist)
-            # Keep `artist` for the final filename only. The tag itself comes
-            # from sonic-core's YTM enrichment, which preserves credited
-            # performers only (e.g. "Drake, Central Cee") and drops writers.
+            display_artist = (artist_index or {}).get('artistName') or args.artist
+            raw_meta_artist = meta.get('artist') or ''
             updates = single_updates(title, explicit)
-            hints = performer_hint_flags([artist, args.artist])
+            index_video = ((artist_index or {}).get('videos') or {}).get(vid) or {}
+            from_index = bool(meta.get('from_index') or index_video)
+            raw_credited = index_video.get('artist') or raw_meta_artist
+            credited_list = []
+            if from_index and raw_credited:
+                _credited_str, credited_list = credited_artists_for_track(
+                    raw_credited, title)
+            hints = performer_hint_flags([display_artist, args.artist])
+            hints += ytm_credit_flags(credited_list)
             # Each parallel single downloads into its own hidden directory so
             # one thread can never pick up another thread's finished file.
             work = dest / f'.download-{uuid.uuid4().hex}'
             work.mkdir(exist_ok=True)
             register_temp_dir(work)
             try:
-                p = download(args, ['--naming', 'artist_title',
-                                    '--output-dir', str(work),
-                                    '--skip-missing', *tag_flags(updates),
-                                    *hints, '--url', url],
-                             timeout=600, total_bytes=single_size,
-                             file_totals=[single_size], label=title)
+                try:
+                    p = download(args, ['--naming', 'artist_title',
+                                        '--output-dir', str(work),
+                                        '--skip-missing',
+                                        *tag_flags(updates),
+                                        *hints, '--url', url],
+                                 timeout=600, total_bytes=single_size,
+                                 file_totals=[single_size], label=title)
+                except subprocess.TimeoutExpired:
+                    rec.update(status='failed', error='timeout after 600s')
+                    commit_single(title, rec)
+                    log(f'[{i}/{len(singles)}] TIMEOUT: {title} after 600s; '
+                        'rerun to resume', flush=True)
+                    return
+                except Exception as exc:
+                    rec.update(status='failed',
+                               error=f'{type(exc).__name__}: {exc}')
+                    commit_single(title, rec)
+                    log(f'[{i}/{len(singles)}] ERROR: {title}: {exc}; '
+                        'rerun to resume', flush=True)
+                    return
                 new = audio_files(work)
                 if not new:
                     rec['status'] = 'failed'
@@ -3511,8 +3697,9 @@ def run_artist(args, artist, song_titles, album_titles):
                     log(f'[{i}/{len(singles)}] FAILED: {title}: {err}', flush=True)
                     return
                 f = sorted(new)[0]
+                tagged_artist = tag(f, 'artist') or display_artist
                 variant = explicit_variant(artist_index, title, explicit)
-                stem = f'{sanitize(artist)} - {sanitize(title)}'
+                stem = f'{sanitize(tagged_artist)} - {sanitize(title)}'
                 if variant:
                     stem += f' ({variant})'
                 target = dest / f'{stem}{f.suffix}'
@@ -3570,9 +3757,11 @@ if __name__ == '__main__':
         sys.stderr.write(
             '\nInterrupted. Finished items are saved; rerun to resume.\n')
         sys.exit(130)
-    except Exception:
-        # Close the pinned display before Python writes the traceback; otherwise
-        # absolute cursor moves interleave with stderr and scramble the output.
+    except Exception as exc:
+        # Close the pinned display before writing to stderr; otherwise absolute
+        # cursor moves interleave and scramble the output.
         if DISPLAY:
             DISPLAY.close()
-        raise
+        msg = str(exc).strip() or exc.__class__.__name__
+        sys.stderr.write(f'\nError: {msg}\n')
+        sys.exit(1)

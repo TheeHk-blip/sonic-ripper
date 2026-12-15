@@ -8,20 +8,36 @@
 
 pub mod analyze;
 pub mod cancel;
+pub mod catalog;
 pub mod download;
 pub mod error;
 pub mod host;
 pub mod http;
 pub mod logger;
 pub mod models;
+pub mod network;
 pub mod settings;
 pub mod spotify;
+pub mod tag_fixer;
+pub mod wiki;
 pub mod youtube;
+pub mod ytm_index;
 
 pub use analyze::{
-    analyze, analyze_with_hints, analyze_with_hints_and_exclusions, AnalyzeProgress,
+    analyze, analyze_with_hints, analyze_with_hints_and_exclusions,
+    analyze_with_hints_exclusions_and_credits, AnalyzeProgress,
 };
-pub use download::{download_batch, download_track, DownloadBatchArgs, DownloadTrackArgs};
+pub use catalog::{
+    cancel_artist_catalog, discover_artist_catalog, download_artist_catalog,
+    CatalogDiscoverRequest, CatalogDiscoverResult, CatalogDownloadRequest, CatalogDownloadResult,
+    CatalogItem, CatalogItemOutcome,
+};
+pub use download::{
+    download_batch, download_track, probe_audio_tags, retag_file, DownloadBatchArgs,
+    DownloadTrackArgs,
+};
 pub use error::{AppError, AppResult};
 pub use host::{Host, HostRef};
 pub use models::{AnalyzeResult, Track};
+pub use network::NetworkStatus;
+pub use tag_fixer::{fix_artist_folder, FixTagJob, FixTagsRequest, FixTagsResult};

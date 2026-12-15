@@ -1,6 +1,12 @@
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
-import { Track } from '../types';
+import {
+  Track,
+  CatalogDiscoverResult,
+  CatalogDownloadResult,
+  FixTagsResult,
+  NetworkStatus,
+} from '../types';
 
 export interface ApiError {
   error: string;
@@ -39,6 +45,9 @@ export interface AppSettings {
   youtubeCookies?: string | null;
   cookiesFromBrowser?: string | null;
   ytdlpClients?: string | null;
+  speedLimitKbps?: number | null;
+  closeToTray?: boolean | null;
+  minimizeToTray?: boolean | null;
 }
 
 export async function getSettings(): Promise<AppSettings> {
@@ -77,6 +86,7 @@ export interface DownloadOptions {
   albumName?: string;
   folderNamingPattern?: string;
   isAlbum?: boolean;
+  workerShare?: number;
 }
 
 export async function downloadTrack(track: Track, opts: DownloadOptions): Promise<string> {
@@ -166,6 +176,128 @@ export async function setYoutubeCookies(cookies?: string | null) {
 export async function setYoutubeCookiesFromBrowser(browser?: string | null) {
   try {
     return await invoke<AppSettings>('set_cookies_from_browser', { browser: browser ?? null });
+  } catch (err) {
+    throw toError(err);
+  }
+}
+
+export async function pickFolder(): Promise<string | null> {
+  const selected = await open({ directory: true, multiple: false });
+  if (!selected || Array.isArray(selected)) return null;
+  return selected;
+}
+
+export interface CatalogDiscoverRequest {
+  artist: string;
+  ytmChannel?: string;
+  artistFolder?: string;
+  refreshIndex?: boolean;
+  indexAgeDays?: number;
+}
+
+export async function discoverArtistCatalog(
+  req: CatalogDiscoverRequest
+): Promise<CatalogDiscoverResult> {
+  try {
+    return await invoke<CatalogDiscoverResult>('discover_artist_catalog', { req });
+  } catch (err) {
+    throw toError(err);
+  }
+}
+
+export interface CatalogDownloadRequest {
+  artist: string;
+  displayArtist?: string;
+  artistFolder: string;
+  selectedAlbumKeys: string[];
+  selectedSingleKeys: string[];
+  format: string;
+  bitrate: string;
+  sampleRate?: string;
+  videoQuality?: string;
+  embedId3Tags?: boolean;
+  concurrency?: number;
+  autoFixYear?: boolean;
+}
+
+export async function downloadArtistCatalog(
+  req: CatalogDownloadRequest
+): Promise<CatalogDownloadResult> {
+  try {
+    return await invoke<CatalogDownloadResult>('download_artist_catalog', { req });
+  } catch (err) {
+    throw toError(err);
+  }
+}
+
+export async function cancelArtistCatalog(): Promise<boolean> {
+  try {
+    return await invoke<boolean>('cancel_artist_catalog');
+  } catch (err) {
+    throw toError(err);
+  }
+}
+
+export interface FixTagsRequest {
+  folder: string;
+  artistName?: string;
+  dryRun?: boolean;
+  offline?: boolean;
+  refreshIndex?: boolean;
+  strict?: boolean;
+  forceYtm?: boolean;
+  workers?: number;
+}
+
+export async function fixArtistFolder(req: FixTagsRequest): Promise<FixTagsResult> {
+  try {
+    return await invoke<FixTagsResult>('fix_artist_folder', { req });
+  } catch (err) {
+    throw toError(err);
+  }
+}
+
+export async function getNetworkStatus(): Promise<NetworkStatus> {
+  try {
+    return await invoke<NetworkStatus>('get_network_status');
+  } catch (err) {
+    throw toError(err);
+  }
+}
+
+export async function setSpeedLimitKbps(limitKbps: number | null): Promise<AppSettings> {
+  try {
+    return await invoke<AppSettings>('set_speed_limit_kbps', { limitKbps });
+  } catch (err) {
+    throw toError(err);
+  }
+}
+
+export async function setTrayBehavior(opts: {
+  closeToTray?: boolean;
+  minimizeToTray?: boolean;
+}): Promise<AppSettings> {
+  try {
+    return await invoke<AppSettings>('set_tray_behavior', {
+      closeToTray: opts.closeToTray ?? null,
+      minimizeToTray: opts.minimizeToTray ?? null,
+    });
+  } catch (err) {
+    throw toError(err);
+  }
+}
+
+export async function hideToTray(): Promise<void> {
+  try {
+    await invoke('hide_to_tray');
+  } catch (err) {
+    throw toError(err);
+  }
+}
+
+export async function showFromTray(): Promise<void> {
+  try {
+    await invoke('show_from_tray');
   } catch (err) {
     throw toError(err);
   }

@@ -54,8 +54,7 @@ export function useVirtualizer({
     const getScrollParent = (node: HTMLElement | null): HTMLElement => {
       if (!node || node === document.body) return document.documentElement;
       const overflowY = window.getComputedStyle(node).overflowY;
-      const isScrollable = overflowY !== 'visible' && overflowY !== 'hidden';
-      if (isScrollable && node.scrollHeight > node.clientHeight) {
+      if (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') {
         return node;
       }
       return getScrollParent(node.parentElement);
@@ -73,8 +72,11 @@ export function useVirtualizer({
           : scrollEl.getBoundingClientRect();
 
       const offsetTop = rect.top - scrollParentRect.top;
-      setScrollOffset(-offsetTop);
-      setViewportHeight(scrollParentRect.height);
+      const nextOffset = offsetTop === 0 ? 0 : -offsetTop;
+      setScrollOffset(prev => (Math.abs(prev - nextOffset) < 0.5 ? prev : nextOffset));
+      setViewportHeight(prev =>
+        Math.abs(prev - scrollParentRect.height) < 0.5 ? prev : scrollParentRect.height
+      );
 
       if (gridItemWidth > 0) {
         const clientWidth = container.clientWidth;
@@ -82,9 +84,9 @@ export function useVirtualizer({
           1,
           Math.floor((clientWidth + gridGap) / (gridItemWidth + gridGap))
         );
-        setColumns(computedCols);
+        setColumns(prev => (prev === computedCols ? prev : computedCols));
       } else {
-        setColumns(1);
+        setColumns(prev => (prev === 1 ? prev : 1));
       }
     };
 
@@ -111,7 +113,7 @@ export function useVirtualizer({
       window.removeEventListener('resize', scheduleMeasure);
       ro.disconnect();
     };
-  }, [containerNode, count, itemHeight, gridItemWidth, gridGap]);
+  }, [containerNode, gridItemWidth, gridGap]);
 
   const itemHeights = useRef(new Map<number, number>());
   const indexToElement = useRef(new Map<number, Element>());
@@ -182,12 +184,30 @@ export function useVirtualizer({
   );
 
   useLayoutEffect(() => {
-    if (count !== 0) return;
-    itemHeights.current.clear();
-    indexToElement.current.forEach(el => itemResizeObserver.current?.unobserve(el));
-    indexToElement.current.clear();
-    scheduleRecompute();
-  }, [count, scheduleRecompute]);
+    if (count === 0) {
+      itemHeights.current.clear();
+      indexToElement.current.forEach(el => itemResizeObserver.current?.unobserve(el));
+      indexToElement.current.clear();
+      scheduleRecompute();
+      return;
+    }
+    let pruned = false;
+    for (const idx of itemHeights.current.keys()) {
+      if (idx >= count) {
+        itemHeights.current.delete(idx);
+        pruned = true;
+      }
+    }
+    for (const [idx, el] of indexToElement.current.entries()) {
+      if (idx >= count || !el.isConnected) {
+        itemResizeObserver.current?.unobserve(el);
+        indexToElement.current.delete(idx);
+      }
+    }
+    if (pruned) {
+      scheduleRecompute();
+    }
+  }, [count, scrollOffset, scheduleRecompute]);
 
   const rowOffsets = useMemo(() => {
     const totalRows = count === 0 ? 0 : Math.ceil(count / columns);

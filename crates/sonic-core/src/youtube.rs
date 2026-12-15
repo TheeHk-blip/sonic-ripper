@@ -16,6 +16,8 @@ use crate::logger;
 use crate::models::{ScrapedTrackItem, Track};
 
 const CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(60);
+const SEARCH_CACHE_MAX_ENTRIES: usize = 512;
 const DIRECT_SEARCH_LIMIT: u32 = 10;
 
 #[derive(Debug, Clone)]
@@ -38,6 +40,7 @@ static CACHE: Lazy<Mutex<HashMap<String, CacheEntry>>> = Lazy::new(|| Mutex::new
 #[derive(Default)]
 struct YoutubeCookieState {
     cookies_path: Option<String>,
+    cookies_raw: Option<String>,
     cookies_from_browser: Option<String>,
 }
 
@@ -46,7 +49,16 @@ static YOUTUBE_COOKIES: Lazy<Mutex<YoutubeCookieState>> =
 
 fn write_private_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write;
-    let _ = std::fs::remove_file(path);
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!(
+        ".sonic-cookies-{}-{}.tmp",
+        std::process::id(),
+        stamp
+    ));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -54,29 +66,65 @@ fn write_private_file(path: &std::path::Path, contents: &str) -> std::io::Result
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    opts.open(path)?.write_all(contents.as_bytes())
+    let write_res = opts
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(contents.as_bytes()));
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 pub fn set_youtube_cookies(raw_cookies: Option<String>) {
-    let mut state = YOUTUBE_COOKIES.lock().unwrap();
-    let path = std::env::temp_dir().join("sonic-youtube-cookies.txt");
-    match raw_cookies.filter(|s| !s.trim().is_empty()) {
+    let mut state = YOUTUBE_COOKIES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = std::env::temp_dir().join(format!("sonic-youtube-cookies-{}.txt", std::process::id()));
+    let normalized = raw_cookies.filter(|s| !s.trim().is_empty());
+    if state.cookies_raw == normalized
+        && normalized
+            .as_ref()
+            .is_none_or(|_| state.cookies_path.as_deref().is_some_and(|p| std::path::Path::new(p).exists()))
+    {
+        return;
+    }
+    match normalized {
         Some(raw) => match write_private_file(&path, &raw) {
-            Ok(()) => state.cookies_path = Some(path.to_string_lossy().into_owned()),
+            Ok(()) => {
+                state.cookies_path = Some(path.to_string_lossy().into_owned());
+                state.cookies_raw = Some(raw);
+            }
             Err(e) => {
                 logger::warn(format!("[YouTube] failed to write cookies file: {e}"));
                 state.cookies_path = None;
+                state.cookies_raw = None;
             }
         },
         None => {
             let _ = std::fs::remove_file(&path);
             state.cookies_path = None;
+            state.cookies_raw = None;
         }
     }
 }
 
 pub fn set_cookies_from_browser(browser: Option<String>) {
-    YOUTUBE_COOKIES.lock().unwrap().cookies_from_browser = browser.filter(|s| !s.trim().is_empty());
+    YOUTUBE_COOKIES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .cookies_from_browser = browser.filter(|s| !s.trim().is_empty());
+}
+
+pub(crate) fn youtube_cookie_source() -> (Option<String>, Option<String>) {
+    let state = YOUTUBE_COOKIES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    (state.cookies_path.clone(), state.cookies_from_browser.clone())
 }
 
 // The `--cookies`/`--cookies-from-browser` args to append to every sidecar
@@ -84,7 +132,9 @@ pub fn set_cookies_from_browser(browser: Option<String>) {
 // `set_youtube_cookies`/`set_cookies_from_browser`. Empty if neither is set
 // (the previous, cookie-less behavior).
 fn cookie_args() -> Vec<String> {
-    let state = YOUTUBE_COOKIES.lock().unwrap();
+    let state = YOUTUBE_COOKIES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut args = Vec::new();
     if let Some(path) = &state.cookies_path {
         args.push("--cookies".to_string());
@@ -122,10 +172,10 @@ struct YtDlpFlatEntry {
 }
 
 #[derive(Deserialize)]
-struct YtThumb {
-    url: String,
-    width: Option<u32>,
-    height: Option<u32>,
+pub(crate) struct YtThumb {
+    pub(crate) url: String,
+    pub(crate) width: Option<u32>,
+    pub(crate) height: Option<u32>,
 }
 
 fn pick_best_thumbnail(
@@ -228,6 +278,7 @@ fn extract_youtube_id(input: &str) -> Option<String> {
                     .query_pairs()
                     .find(|(k, _)| k == "v")
                     .map(|(_, v)| v.into_owned())
+                    .filter(|id| !id.is_empty())
             } else if parsed.path().starts_with("/shorts/") || parsed.path().starts_with("/embed/")
             {
                 parsed
@@ -405,6 +456,15 @@ async fn run_yt_dlp_streaming(
             }
             ProcessEvent::Stderr(bytes) => {
                 stderr_buf.push_str(&String::from_utf8_lossy(&bytes));
+                stderr_buf.push('\n');
+                const MAX_STREAM_STDERR: usize = 128 * 1024;
+                if stderr_buf.len() > MAX_STREAM_STDERR {
+                    let mut cut = stderr_buf.len() - MAX_STREAM_STDERR;
+                    while cut < stderr_buf.len() && !stderr_buf.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    stderr_buf.drain(..cut);
+                }
             }
             ProcessEvent::Error(e) => {
                 logger::warn(format!("[YouTube] yt-dlp process error: {e}"));
@@ -472,9 +532,14 @@ async fn search_youtube_raw(app: &HostRef, query: &str) -> Option<YoutubeMatch> 
     let cache_key = query.trim().to_lowercase();
 
     {
-        let cache = CACHE.lock().unwrap();
+        let cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(entry) = cache.get(&cache_key) {
-            if entry.inserted_at.elapsed() < CACHE_TTL {
+            let ttl = if entry.value.is_some() {
+                CACHE_TTL
+            } else {
+                NEGATIVE_CACHE_TTL
+            };
+            if entry.inserted_at.elapsed() < ttl {
                 return entry.value.clone();
             }
         }
@@ -482,7 +547,21 @@ async fn search_youtube_raw(app: &HostRef, query: &str) -> Option<YoutubeMatch> 
 
     let matched = search_youtube_many(app, query, 1).await.into_iter().next();
 
-    CACHE.lock().unwrap().insert(
+    let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.len() >= SEARCH_CACHE_MAX_ENTRIES {
+        cache.retain(|_, entry| {
+            let ttl = if entry.value.is_some() {
+                CACHE_TTL
+            } else {
+                NEGATIVE_CACHE_TTL
+            };
+            entry.inserted_at.elapsed() < ttl
+        });
+        if cache.len() >= SEARCH_CACHE_MAX_ENTRIES {
+            cache.clear();
+        }
+    }
+    cache.insert(
         cache_key,
         CacheEntry {
             value: matched.clone(),
@@ -1212,19 +1291,27 @@ fn strip_featured_artist_clause(title: &str) -> String {
         }
     }
 
-    let lower = title.to_lowercase();
-    let bytes = lower.as_bytes();
-    for marker in ["feat", "ft", "featuring"] {
-        let mut search_from = 0;
-        while let Some(rel_pos) = lower[search_from..].find(marker) {
-            let pos = search_from + rel_pos;
-            let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+    let bytes = title.as_bytes();
+    for (pos, ch) in title.char_indices() {
+        if !matches!(ch, 'f' | 'F') {
+            continue;
+        }
+        let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        if !before_ok {
+            continue;
+        }
+        for marker in ["featuring", "feat", "ft"] {
             let after = pos + marker.len();
-            let after_ok = after >= bytes.len() || !bytes[after].is_ascii_alphanumeric();
-            if before_ok && after_ok {
-                return title[..pos].to_string();
+            if after <= bytes.len()
+                && title
+                    .get(pos..after)
+                    .is_some_and(|slice| slice.eq_ignore_ascii_case(marker))
+            {
+                let after_ok = after >= bytes.len() || !bytes[after].is_ascii_alphanumeric();
+                if after_ok {
+                    return title[..pos].to_string();
+                }
             }
-            search_from = after;
         }
     }
 
@@ -1420,12 +1507,11 @@ fn match_score(
     // channels when available — see `is_topic_channel` / `is_official_channel`.
     // Doesn't reject anything on its own; only matters when deciding between
     // two candidates that both already cleared every check above.
-    let channel_bonus = if is_topic_channel(&candidate_uploader) {
-        0.15
-    } else if is_vevo_channel(&candidate_uploader, artist) {
-        0.15
-    } else if is_official_channel(&candidate_uploader) {
-        0.10
+    let channel_bonus =
+        if is_topic_channel(&candidate_uploader) || is_vevo_channel(&candidate_uploader, artist) {
+            0.15
+        } else if is_official_channel(&candidate_uploader) {
+            0.10
     } else if !candidate_uploader.trim().is_empty()
         && words_cover_credited_artist(&candidate_uploader_words, artist)
     {
@@ -1849,7 +1935,7 @@ async fn best_scored_match(
         }
 
         let key = (weak, album_differs, rank);
-        if best.as_ref().map_or(true, |(best_key, _)| key < *best_key) {
+        if best.as_ref().is_none_or(|(best_key, _)| key < *best_key) {
             best = Some((key, candidate.clone()));
         }
     }
@@ -2163,21 +2249,21 @@ pub async fn find_validated_audio_match(
 
 const FALLBACK_COVER: &str = "";
 
-#[derive(Deserialize)]
-struct YtDlpFullEntry {
-    release_year: Option<i64>,
-    release_date: Option<String>,
-    album: Option<String>,
-    artist: Option<String>,
-    artists: Option<Vec<String>>,
-    track: Option<String>,
-    thumbnail: Option<String>,
-    thumbnails: Option<Vec<YtThumb>>,
-    duration: Option<f64>,
-    title: Option<String>,
-    uploader: Option<String>,
-    channel: Option<String>,
-    description: Option<String>,
+#[derive(Default, Deserialize)]
+pub(crate) struct YtDlpFullEntry {
+    pub(crate) release_year: Option<i64>,
+    pub(crate) release_date: Option<String>,
+    pub(crate) album: Option<String>,
+    pub(crate) artist: Option<String>,
+    pub(crate) artists: Option<Vec<String>>,
+    pub(crate) track: Option<String>,
+    pub(crate) thumbnail: Option<String>,
+    pub(crate) thumbnails: Option<Vec<YtThumb>>,
+    pub(crate) duration: Option<f64>,
+    pub(crate) title: Option<String>,
+    pub(crate) uploader: Option<String>,
+    pub(crate) channel: Option<String>,
+    pub(crate) description: Option<String>,
 }
 
 // Every full lookup is a separate yt-dlp process (~12 s in practice), so they
@@ -2197,7 +2283,7 @@ static INFO_CACHE: Lazy<Mutex<HashMap<String, String>>> = Lazy::new(|| Mutex::ne
 // processes reuse the same raw yt-dlp entries instead of paying ~12 s again.
 const INFO_DISK_CACHE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 
-fn info_cache_dir() -> Option<PathBuf> {
+pub(crate) fn info_cache_dir() -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("SONIC_INFO_CACHE_DIR") {
         if !dir.trim().is_empty() {
             return Some(PathBuf::from(dir));
@@ -2306,23 +2392,38 @@ fn write_info_disk_cache(app: &HostRef, video_id: &str, raw: &str) {
         path.file_name().and_then(|n| n.to_str()).unwrap_or("entry")
     ));
     if std::fs::write(&temp, raw).is_ok() {
-        let _ = std::fs::rename(&temp, &path);
+        if std::fs::rename(&temp, &path).is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
     } else {
         let _ = std::fs::remove_file(&temp);
     }
 }
+
+static IN_FLIGHT_INFO: Lazy<Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Option<String>>>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
 
 async fn fetch_full_video_info(
     app: &HostRef,
     video_id: &str,
     label: &str,
 ) -> Option<YtDlpFullEntry> {
-    let cached = INFO_CACHE
+    let mem_cached = INFO_CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(video_id)
-        .cloned()
-        .or_else(|| read_info_disk_cache(app, video_id));
+        .cloned();
+    let cached = match mem_cached {
+        Some(raw) => Some(raw),
+        None => {
+            let app_c = app.clone();
+            let vid_c = video_id.to_string();
+            tokio::task::spawn_blocking(move || read_info_disk_cache(&app_c, &vid_c))
+                .await
+                .ok()
+                .flatten()
+        }
+    };
     if let Some(raw) = cached {
         if let Ok(entry) = serde_json::from_str::<YtDlpFullEntry>(&raw) {
             INFO_CACHE
@@ -2336,48 +2437,78 @@ async fn fetch_full_video_info(
         }
     }
 
-    let _permit = INFO_LOOKUP_PERMITS.acquire().await.ok();
-    let url = format!("https://www.youtube.com/watch?v={video_id}");
-    let mut args = vec![
-        "--dump-json".to_string(),
-        "--no-warnings".to_string(),
-        // The batch downloader uses web_music; the old web,android lookup
-        // returns only storyboards for current player builds and fills the log
-        // with EJS challenge failures. Keep metadata lookups on the same
-        // client so enrichment cannot stall a download.
-        "--extractor-args".to_string(),
-        "youtube:player_client=web_music".to_string(),
-    ];
-    args.extend(js_runtime_args(app));
-    args.extend(cookie_args());
-    args.push(url);
-
-    let output = app.run_output("sonic-yt-dlp", args).await.ok()?;
-    if !output.success {
-        logger::warn(format!(
-            "[YouTube] Fetching full video info failed for \"{label}\" ({video_id}): {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-        return None;
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let parsed = stdout.lines().find_map(|line| {
-        serde_json::from_str::<YtDlpFullEntry>(line)
-            .ok()
-            .map(|entry| (line.to_string(), entry))
-    });
-    let entry = parsed.map(|(raw, entry)| {
-        let mut cache = INFO_CACHE
+    let cell = {
+        let mut inflight = IN_FLIGHT_INFO
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if cache.len() >= INFO_CACHE_MAX_ENTRIES {
-            cache.clear();
+        inflight
+            .entry(video_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
+            .clone()
+    };
+
+    let raw_opt = cell
+        .get_or_init(|| async {
+            let _permit = INFO_LOOKUP_PERMITS.acquire().await.ok();
+            let url = format!("https://www.youtube.com/watch?v={video_id}");
+            let mut args = vec![
+                "--dump-json".to_string(),
+                "--no-warnings".to_string(),
+                "--extractor-args".to_string(),
+                "youtube:player_client=web_music".to_string(),
+            ];
+            args.extend(js_runtime_args(app));
+            args.extend(cookie_args());
+            args.push(url);
+
+            let output = match app.run_output("sonic-yt-dlp", args).await {
+                Ok(o) => o,
+                Err(_) => return None,
+            };
+            if !output.success {
+                logger::warn(format!(
+                    "[YouTube] Fetching full video info failed for \"{label}\" ({video_id}): {}",
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+                return None;
+            }
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let raw_line = stdout.lines().find(|line| {
+                serde_json::from_str::<YtDlpFullEntry>(line).is_ok()
+            });
+            raw_line.map(|line| {
+                let raw = line.to_string();
+                let mut cache = INFO_CACHE
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if cache.len() >= INFO_CACHE_MAX_ENTRIES {
+                    cache.clear();
+                }
+                cache.insert(video_id.to_string(), raw.clone());
+                let app_c = app.clone();
+                let vid_c = video_id.to_string();
+                let raw_c = raw.clone();
+                tokio::task::spawn_blocking(move || write_info_disk_cache(&app_c, &vid_c, &raw_c));
+                raw
+            })
+        })
+        .await
+        .clone();
+
+    {
+        let mut inflight = IN_FLIGHT_INFO
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inflight
+            .get(video_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &cell))
+        {
+            inflight.remove(video_id);
         }
-        cache.insert(video_id.to_string(), raw.clone());
-        write_info_disk_cache(app, video_id, &raw);
-        entry
-    });
+    }
+
+    let entry = raw_opt.and_then(|raw| serde_json::from_str::<YtDlpFullEntry>(&raw).ok());
 
     if let Some(entry) = &entry {
         match &entry.title {
@@ -2420,35 +2551,25 @@ fn year_from_full_entry(entry: &YtDlpFullEntry) -> Option<String> {
     if let Some(y) = entry.release_year {
         return Some(y.to_string());
     }
-    entry
-        .release_date
-        .as_ref()
-        .filter(|d| d.len() >= 4)
-        .map(|d| d[..4].to_string())
+    entry.release_date.as_ref().and_then(|d| {
+        let year: String = d.chars().take(4).collect();
+        (year.chars().count() == 4).then_some(year)
+    })
 }
 
 fn full_entry_artist(info: &YtDlpFullEntry) -> Option<String> {
-    let list: Vec<&str> = info
-        .artists
+    let title = info
+        .track
         .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .map(|a| a.trim())
-        .filter(|a| !a.is_empty())
-        .collect();
-    if !list.is_empty() {
-        return Some(list.join(", "));
-    }
-    info.artist
-        .as_deref()
-        .map(str::trim)
-        .filter(|a| !a.is_empty())
-        .map(str::to_string)
+        .or(info.title.as_deref())
+        .unwrap_or("");
+    let filtered = performer_credits(info, &[], title);
+    (!filtered.is_empty()).then_some(filtered)
 }
 
 static FEAT_RE: Lazy<regex::Regex> = Lazy::new(|| {
     regex::Regex::new(
-        r"(?i)[\(\[]\s*(?:feat|ft|featuring)\.?\s+([^\)\]]+)[\)\]]|\b(?:feat|ft|featuring)\.?\s+(.+)$",
+        r"(?i)[\(\[]\s*(?:feat|ft|featuring|with)\.?\s+([^\)\]]+)[\)\]]|\b(?:feat|ft|featuring)\.?\s+(.+)$",
     )
     .unwrap()
 });
@@ -2456,7 +2577,7 @@ static FEAT_RE: Lazy<regex::Regex> = Lazy::new(|| {
 static FEAT_SPLIT_RE: Lazy<regex::Regex> =
     Lazy::new(|| regex::Regex::new(r"(?i)\s*(?:,|&|\+|\band\b|\bx\b)\s*").unwrap());
 
-fn featured_from_title(title: &str) -> Vec<String> {
+pub(crate) fn featured_from_title(title: &str) -> Vec<String> {
     let Some(caps) = FEAT_RE.captures(title) else {
         return Vec::new();
     };
@@ -2477,11 +2598,19 @@ fn featured_from_title(title: &str) -> Vec<String> {
         .collect()
 }
 
+fn contains_artist_credit(csv: &str, candidate: &str) -> bool {
+    let candidate = candidate.trim();
+    !candidate.is_empty()
+        && csv
+            .split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case(candidate))
+}
+
 // Appends featured artists named in `title` that `artist` doesn't already credit.
 fn merge_featured_artists(artist: &str, title: &str) -> String {
     let mut out = artist.trim().to_string();
     for name in featured_from_title(title) {
-        if !out.to_lowercase().contains(&name.to_lowercase()) {
+        if !contains_artist_credit(&out, &name) {
             if !out.is_empty() {
                 out.push_str(", ");
             }
@@ -2492,50 +2621,244 @@ fn merge_featured_artists(artist: &str, title: &str) -> String {
 }
 
 static LEGAL_CREDIT_RE: Lazy<Regex> = Lazy::new(|| {
-    regex::Regex::new(r"^\s*[A-Za-z]\.\s+[A-Za-z][A-Za-z'’\-]*(?:\s+[A-Za-z][A-Za-z'’\-]*)*\s*$")
-        .unwrap()
+    regex::Regex::new(
+        r"^\s*(?:[A-Za-z]\.\s+)+[A-Za-z][A-Za-z'’\-]*(?:\s+[A-Za-z][A-Za-z'’\-]*)*\s*$",
+    )
+    .unwrap()
 });
 static ROLE_LEAD_RE: Lazy<Regex> = Lazy::new(|| {
     regex::Regex::new(
-        r"(?i)^\s*(?:producer|writer|written by|composer|mixer|mixed by|engineer|mastering|remixer|arranger|programming|host|narrator|dj)\b",
+        r"(?i)^\s*(?:producer|prod\.?|writer|written\s+by|composer|lyricist|songwriter|mixer|mixed\s+by|engineer|mastering|remixer|arranger|arr\.?|programming|host|narrator|dj|feat\.?|featuring|ft\.?)(?:\b|:)",
     )
     .unwrap()
 });
 static ROLE_TAIL_RE: Lazy<Regex> = Lazy::new(|| {
     regex::Regex::new(
-        r"(?i)\b(?:producer|writer|composer|mixer|engineer|remixer|arranger|programming)\s*$",
+        r"(?i)\b(?:producer|writer|composer|lyricist|songwriter|mixer|engineer|remixer|arranger|programming|mastering|director|coordinator)\s*$",
     )
     .unwrap()
 });
+static CREDIT_VALUE_SPLIT_RE: Lazy<Regex> =
+    Lazy::new(|| regex::Regex::new(r"\s*(?:,|/|;)\s*").unwrap());
 
-fn push_unique_credit(out: &mut Vec<String>, name: String) {
+pub(crate) fn push_unique_credit(out: &mut Vec<String>, name: String) {
     let name = name.trim().to_string();
     if !name.is_empty() && !out.iter().any(|v| v.eq_ignore_ascii_case(&name)) {
         out.push(name);
     }
 }
 
-fn description_role_names(info: &YtDlpFullEntry) -> Vec<String> {
-    const PREFIXES: &[&str] = &[
-        "producer:", "writers:", "writer:", "written by:", "composer:",
-        "mixer:", "mixed by:", "engineer:", "mastering:", "remixer:",
-        "arranger:", "programming:", "dj:",
+pub(crate) fn is_placeholder_credit(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "unknown" | "various" | "various artists" | "none" | "n/a" | "copyright control"
+    )
+}
+
+pub(crate) fn is_inverted_or_alias_credit(name: &str, primary_candidates: &[String]) -> bool {
+    let trimmed = name.trim();
+    if trimmed.contains(',')
+        && trimmed.chars().any(|c| c.is_ascii_alphabetic())
+        && trimmed == trimmed.to_uppercase()
+    {
+        return true;
+    }
+    if let Some((last, first)) = trimmed.split_once(',') {
+        let reordered = format!("{} {}", first.trim(), last.trim());
+        if primary_candidates
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(reordered.trim()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_role_label(label: &str) -> String {
+    label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn is_explicit_performer_label(label: &str) -> bool {
+    matches!(
+        label,
+        "main artist"
+            | "primary artist"
+            | "featured artist"
+            | "featured performance"
+            | "featured vocals"
+            | "artist"
+    )
+}
+
+fn is_non_performer_role_label(label: &str) -> bool {
+    if is_explicit_performer_label(label) || label == "associated performer" || label == "released on"
+    {
+        return false;
+    }
+    const KEYWORDS: &[&str] = &[
+        "producer",
+        "production",
+        "additionalproducer",
+        "writer",
+        "written",
+        "composer",
+        "composed",
+        "lyricist",
+        "songwriter",
+        "author",
+        "adapter",
+        "arranger",
+        "arranged",
+        "hornarranger",
+        "stringarranger",
+        "recordingarranger",
+        "mixer",
+        "mixed",
+        "mixing",
+        "re-mixer",
+        "remixer",
+        "mastering",
+        "mastered",
+        "masterer",
+        "engineer",
+        "programmer",
+        "programming",
+        "drumprogrammer",
+        "studio personnel",
+        "a&r",
+        "a& r",
+        "aandr",
+        "a and r",
+        "aand radministrator",
+        "artwork",
+        "publisher",
+        "legal",
+        "manager",
+        "marketing",
+        "contractor",
+        "orchestracontractor",
+        "translator",
+        "musician",
+        "instrumentation",
+        "instruments",
+        "background vocal",
+        "backing vocal",
+        "additionalvocalist",
+        "bassvocalist",
+        "rapvocalist",
+        "chorus",
+        "conductor",
+        "stringsconductor",
+        "director",
+        "coordinator",
+        "technician",
+        "editor",
+        "beats",
+        "dj",
+        "host",
+        "narrator",
+        "vocals",
+        "vocalist",
+        "drums",
+        "bass",
+        "guitar",
+        "keyboards",
+        "piano",
+        "organ",
+        "percussion",
+        "strings",
+        "horn",
+        "trumpet",
+        "saxophone",
+        "violin",
+        "cello",
+        "flute",
+        "harmonica",
+        "harp",
+        "synthesizer",
+        "cinematography",
+        "color grading",
+        "styling",
+        "vfx",
     ];
+    KEYWORDS.iter().any(|kw| label.contains(kw))
+}
+
+fn split_credit_values(raw: &str, out: &mut Vec<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    push_unique_credit(out, trimmed.to_string());
+    for part in CREDIT_VALUE_SPLIT_RE.split(trimmed) {
+        let part = part.trim();
+        if !part.is_empty() {
+            push_unique_credit(out, part.to_string());
+        }
+    }
+}
+
+fn description_role_names(info: &YtDlpFullEntry) -> Vec<String> {
     let Some(description) = info.description.as_deref() else {
         return Vec::new();
     };
-    description
-        .lines()
-        .filter_map(|line| {
-            let lower = line.trim().to_ascii_lowercase();
-            PREFIXES.iter().find_map(|prefix| {
-                lower
-                    .strip_prefix(prefix)
-                    .map(|name| name.trim().to_string())
-                    .filter(|name| !name.is_empty())
-            })
-        })
-        .collect()
+    let mut out = Vec::new();
+    for line in description.lines() {
+        let Some((raw_label, raw_value)) = line.trim().split_once(':') else {
+            continue;
+        };
+        let label = normalize_role_label(raw_label);
+        if is_non_performer_role_label(&label) {
+            split_credit_values(raw_value, &mut out);
+        }
+    }
+    out
+}
+
+fn description_performer_names(info: &YtDlpFullEntry) -> Vec<String> {
+    let Some(description) = info.description.as_deref() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in description.lines() {
+        let Some((raw_label, raw_value)) = line.trim().split_once(':') else {
+            continue;
+        };
+        let label = normalize_role_label(raw_label);
+        let value = raw_value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        if is_explicit_performer_label(&label) {
+            for part in CREDIT_VALUE_SPLIT_RE.split(value) {
+                let part = part.trim();
+                if !part.is_empty() && !is_placeholder_credit(part) {
+                    push_unique_credit(&mut out, part.to_string());
+                }
+            }
+        } else if label == "associated performer" {
+            // Only extract featured-style lines ("X feat. Y & Z"); plain
+            // Associated Performer entries are often session musicians.
+            if let Some(caps) = FEAT_RE.captures(value) {
+                let full_match = caps.get(0).map(|m| m.start()).unwrap_or(value.len());
+                let lead = value[..full_match].trim();
+                if !lead.is_empty() && !is_placeholder_credit(lead) {
+                    push_unique_credit(&mut out, lead.to_string());
+                }
+                for feat in featured_from_title(value) {
+                    if !is_placeholder_credit(&feat) {
+                        push_unique_credit(&mut out, feat);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn initials_match_credit(short: &str, full: &str) -> bool {
@@ -2554,25 +2877,139 @@ fn initials_match_credit(short: &str, full: &str) -> bool {
     surname.len() > 1 && full.starts_with(initial) && full.ends_with(&surname)
 }
 
-fn is_non_performer_credit(name: &str, role_names: &[String]) -> bool {
+fn strip_label_suffix(role: &str) -> &str {
+    const SUFFIXES: &[&str] = &[
+        " records",
+        " recordings",
+        " music",
+        " muzik",
+        " productions",
+        " production",
+        " entertainment",
+        " publishing",
+        " group",
+        " ltd",
+        " llc",
+        " inc",
+    ];
+    let mut cur = role.trim();
+    loop {
+        let lower = cur.to_ascii_lowercase();
+        let Some(suffix) = SUFFIXES.iter().find(|s| lower.ends_with(*s)) else {
+            return cur;
+        };
+        let next = cur[..cur.len() - suffix.len()].trim();
+        if next.is_empty() {
+            return cur;
+        }
+        cur = next;
+    }
+}
+
+pub(crate) fn role_lead_matches(name: &str) -> bool {
+    ROLE_LEAD_RE.is_match(name)
+}
+
+pub(crate) fn production_role_names(info: &YtDlpFullEntry) -> Vec<String> {
+    const PROD_KEYWORDS: &[&str] = &[
+        "producer",
+        "production",
+        "additionalproducer",
+        "arranger",
+        "arranged",
+        "hornarranger",
+        "stringarranger",
+        "recordingarranger",
+        "mixer",
+        "mixed",
+        "mixing",
+        "re-mixer",
+        "remixer",
+        "mastering",
+        "mastered",
+        "masterer",
+        "engineer",
+        "programmer",
+        "programming",
+        "drumprogrammer",
+        "studio personnel",
+        "a&r",
+        "a& r",
+        "aandr",
+        "a and r",
+        "aand radministrator",
+        "artwork",
+        "publisher",
+        "legal",
+        "manager",
+        "marketing",
+        "contractor",
+        "orchestracontractor",
+        "director",
+        "coordinator",
+        "technician",
+        "editor",
+        "beats",
+    ];
+    let Some(description) = info.description.as_deref() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in description.lines() {
+        let Some((raw_label, raw_value)) = line.trim().split_once(':') else {
+            continue;
+        };
+        let label = normalize_role_label(raw_label);
+        if !is_explicit_performer_label(&label)
+            && label != "associated performer"
+            && label != "released on"
+            && PROD_KEYWORDS.iter().any(|kw| label.contains(kw))
+        {
+            split_credit_values(raw_value, &mut out);
+        }
+    }
+    out
+}
+
+pub(crate) fn is_non_performer_credit(name: &str, role_names: &[String], primary_candidates: &[String]) -> bool {
     let name = name.trim();
+    if is_placeholder_credit(name) {
+        return true;
+    }
     if ROLE_LEAD_RE.is_match(name) || ROLE_TAIL_RE.is_match(name) {
         return true;
     }
     if LEGAL_CREDIT_RE.is_match(name) {
         return true;
     }
+    if is_inverted_or_alias_credit(name, primary_candidates) {
+        return true;
+    }
     role_names.iter().any(|role| {
-        role.eq_ignore_ascii_case(name) || initials_match_credit(name, role)
+        role.eq_ignore_ascii_case(name)
+            || strip_label_suffix(role).eq_ignore_ascii_case(name)
+            || initials_match_credit(name, role)
     })
 }
 
-// YTM's `artists` list can include writers alongside performers (for example
-// "Drake, Central Cee, A. Graham, ..."). Keep only real performance credits:
-// exact YTM artist names, plus the channel/hint/featured names that must never
-// be filtered out. Legal-name-style credits and description role lines are
-// writers/producers and are dropped.
-fn performer_credits(info: &YtDlpFullEntry, hints: &[String], title: &str) -> String {
+// YTM's `artists` list often mixes writers, producers, engineers, and legal
+// aliases alongside performers (for example "Buju Banton, Anthony St Aubyn
+// Kelly, Mark Myrie" or "Don Carlos, CARLOS, DON, Arr: PALMER, ROBERT"). Keep
+// only primary + featured artists: explicit performer hints, YTM-credited
+// performers that aren't contradicted by production roles in the description,
+// Topic-channel artist names, channel names matching a credited artist,
+// `Main Artist` / `Featured Artist` description credits, featured names in the
+// title, and the track's primary non-role credit.
+pub(crate) fn performer_credits(info: &YtDlpFullEntry, hints: &[String], title: &str) -> String {
+    performer_credits_with_ytm(info, hints, &[], title)
+}
+
+pub(crate) fn performer_credits_with_ytm(
+    info: &YtDlpFullEntry,
+    hints: &[String],
+    ytm_credits: &[String],
+    title: &str,
+) -> String {
     let raw: Vec<&str> = info
         .artists
         .as_deref()
@@ -2594,30 +3031,81 @@ fn performer_credits(info: &YtDlpFullEntry, hints: &[String], title: &str) -> St
     };
 
     let role_names = description_role_names(info);
-    let mut protected: Vec<String> = Vec::new();
+    let prod_roles = production_role_names(info);
+    let mut allowed: Vec<String> = Vec::new();
     for hint in hints {
-        push_unique_credit(&mut protected, hint.clone());
+        if !is_placeholder_credit(hint) {
+            push_unique_credit(&mut allowed, hint.clone());
+        }
     }
-    for name in [info.channel.as_deref(), info.uploader.as_deref()]
+    let explicit_performers = description_performer_names(info);
+    let has_explicit_performers = !explicit_performers.is_empty();
+    for name in explicit_performers {
+        push_unique_credit(&mut allowed, name);
+    }
+    for credit in ytm_credits {
+        let credit = credit.trim();
+        if credit.is_empty() || is_placeholder_credit(credit) {
+            continue;
+        }
+        if allowed.iter().any(|p| p.eq_ignore_ascii_case(credit))
+            || !is_non_performer_credit(credit, &prod_roles, &allowed)
+        {
+            push_unique_credit(&mut allowed, credit.to_string());
+        }
+    }
+    for raw_channel in [info.channel.as_deref(), info.uploader.as_deref()]
         .into_iter()
         .flatten()
-        .filter_map(artist_from_uploader)
     {
-        push_unique_credit(&mut protected, name);
+        let Some(name) = artist_from_uploader(raw_channel) else {
+            continue;
+        };
+        if is_placeholder_credit(&name) {
+            continue;
+        }
+        // Only trust a channel/uploader unconditionally when it is a `- Topic`
+        // artist channel or when `raw` has no artist credits at all; otherwise
+        // non-Topic channel handles/aliases (like "VybzKartelRadio" or
+        // "Donald Glover") are only protected if they already appear in `raw`.
+        if is_topic_channel(raw_channel.trim())
+            || raw.is_empty()
+            || raw.iter().any(|r| r.eq_ignore_ascii_case(&name))
+        {
+            push_unique_credit(&mut allowed, name);
+        }
     }
-    for name in featured_from_title(title) {
-        push_unique_credit(&mut protected, name);
+    for title_source in [
+        Some(title),
+        info.track.as_deref(),
+        info.title.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for name in featured_from_title(title_source) {
+            if !is_placeholder_credit(&name) {
+                push_unique_credit(&mut allowed, name);
+            }
+        }
+    }
+
+    if !has_explicit_performers {
+        if let Some(primary) = raw.iter().copied().find(|name| {
+            allowed.iter().any(|p| p.eq_ignore_ascii_case(name))
+                || !is_non_performer_credit(name, &role_names, &allowed)
+        }) {
+            push_unique_credit(&mut allowed, primary.to_string());
+        }
     }
 
     let mut kept: Vec<String> = Vec::new();
     for name in raw {
-        if protected.iter().any(|p| p.eq_ignore_ascii_case(name)) {
-            push_unique_credit(&mut kept, name.to_string());
-        } else if !is_non_performer_credit(name, &role_names) {
+        if allowed.iter().any(|p| p.eq_ignore_ascii_case(name)) {
             push_unique_credit(&mut kept, name.to_string());
         }
     }
-    for name in protected {
+    for name in allowed {
         push_unique_credit(&mut kept, name);
     }
     kept.join(", ")
@@ -2630,7 +3118,12 @@ const YOUTUBE_ENRICH_CONCURRENCY: usize = 6;
 // across all tracks, so the per-track lookups only repeated the same answer.
 // The album artist is the playlist's single artist; for a compilation (track
 // artists differ) it is "Various Artists" rather than whoever is listed first.
-fn apply_album_metadata(tracks: &mut [Track], info: &YtDlpFullEntry, playlist_album: &str) {
+fn apply_album_metadata(
+    tracks: &mut [Track],
+    info: &YtDlpFullEntry,
+    playlist_album: &str,
+    hints: &[String],
+) {
     let album = info
         .album
         .as_deref()
@@ -2645,12 +3138,20 @@ fn apply_album_metadata(tracks: &mut [Track], info: &YtDlpFullEntry, playlist_al
     let uniform = tracks
         .iter()
         .all(|t| Some(&t.artist) == first_artist.as_ref());
-    let shared_artist = if uniform {
-        first_artist.filter(|a| a != "Unknown Artist")
+    let clean_entry_artist = {
+        let title = info
+            .track
+            .as_deref()
+            .or(info.title.as_deref())
+            .unwrap_or("");
+        let filtered = performer_credits(info, hints, title);
+        (!filtered.is_empty()).then_some(filtered)
+    };
+    let album_artist = if uniform {
+        clean_entry_artist.or_else(|| first_artist.filter(|a| a != "Unknown Artist"))
     } else {
         Some("Various Artists".to_string())
     };
-    let album_artist = shared_artist.or_else(|| full_entry_artist(info));
 
     for track in tracks.iter_mut() {
         track.album = album.clone();
@@ -2689,6 +3190,7 @@ async fn enrich_tracks_with_youtube_metadata(
     tracks: &mut [Track],
     album_name: Option<&str>,
     hints: &[String],
+    ytm_credits: &[String],
 ) {
     let listing_total = tracks.len() as u32;
     let overall_total = (listing_total * 2).max(1);
@@ -2707,7 +3209,7 @@ async fn enrich_tracks_with_youtube_metadata(
     if let (Some(album_name), Some(first)) = (album_name, tracks.first()) {
         let (first_id, first_title) = (first.id.clone(), first.title.clone());
         if let Some(info) = fetch_full_video_info(app, &first_id, &first_title).await {
-            apply_album_metadata(tracks, &info, album_name);
+            apply_album_metadata(tracks, &info, album_name, hints);
             album_applied = true;
         }
     }
@@ -2740,7 +3242,8 @@ async fn enrich_tracks_with_youtube_metadata(
             if let Some(track) = tracks.get_mut(i) {
                 let raw_title = track.title.clone();
                 let info_artist = full_entry_artist(&info);
-                let info_performers = performer_credits(&info, hints, &raw_title);
+                let info_performers =
+                    performer_credits_with_ytm(&info, hints, ytm_credits, &raw_title);
                 let info_track = info
                     .track
                     .as_deref()
@@ -2790,7 +3293,7 @@ async fn enrich_tracks_with_youtube_metadata(
 // channel for official audio, so the suffix is not part of the name (tags and
 // filenames used to read "Rema - Topic"). Placeholder Topic channels
 // ("Release - Topic") imply no artist at all.
-fn artist_from_uploader(uploader: &str) -> Option<String> {
+pub(crate) fn artist_from_uploader(uploader: &str) -> Option<String> {
     let name = uploader.trim();
     if name.is_empty() || is_placeholder_topic_channel(name) {
         return None;
@@ -2871,13 +3374,22 @@ pub async fn direct_search_tracks(app: &HostRef, query: &str) -> Vec<Track> {
 }
 
 pub async fn resolve_youtube_url(app: &HostRef, url: &str, hints: &[String]) -> Vec<Track> {
+    resolve_youtube_url_with_credits(app, url, hints, &[]).await
+}
+
+pub async fn resolve_youtube_url_with_credits(
+    app: &HostRef,
+    url: &str,
+    hints: &[String],
+    ytm_credits: &[String],
+) -> Vec<Track> {
     let Some(video_id) = extract_youtube_id(url) else {
         return Vec::new();
     };
     let canonical = format!("https://www.youtube.com/watch?v={video_id}");
     let entries = run_yt_dlp_direct(app, &canonical).await;
     let mut tracks = entries_to_tracks(entries, url);
-    enrich_tracks_with_youtube_metadata(app, &mut tracks, None, hints).await;
+    enrich_tracks_with_youtube_metadata(app, &mut tracks, None, hints, ytm_credits).await;
     tracks
 }
 
@@ -2904,6 +3416,16 @@ pub async fn resolve_youtube_playlist(
     hints: &[String],
     excluded_ids: &[String],
 ) -> (String, bool, Vec<Track>) {
+    resolve_youtube_playlist_with_credits(app, url, hints, excluded_ids, &[]).await
+}
+
+pub async fn resolve_youtube_playlist_with_credits(
+    app: &HostRef,
+    url: &str,
+    hints: &[String],
+    excluded_ids: &[String],
+    ytm_credits: &[String],
+) -> (String, bool, Vec<Track>) {
     let Some(playlist_id) = extract_youtube_playlist_id(url) else {
         return (url.to_string(), false, Vec::new());
     };
@@ -2927,7 +3449,7 @@ pub async fn resolve_youtube_playlist(
     let mut tracks = drop_excluded_tracks(tracks, excluded_ids);
     // An album playlist shares album/year/cover across tracks: one lookup, not N.
     let album_name = is_album.then_some(playlist_name.as_str());
-    enrich_tracks_with_youtube_metadata(app, &mut tracks, album_name, hints).await;
+    enrich_tracks_with_youtube_metadata(app, &mut tracks, album_name, hints, ytm_credits).await;
     (playlist_name, is_album, tracks)
 }
 
@@ -3053,7 +3575,7 @@ mod tests {
         .expect("write second cookies");
         std::fs::write(
             &account_path,
-            format!(".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\txyz\n"),
+            ".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\txyz\n",
         )
         .expect("write different account cookies");
         let host: HostRef = Arc::new(TestHost);
@@ -3112,14 +3634,25 @@ mod tests {
     }
 
     #[test]
-    fn performer_credits_keep_album_artist_and_drop_description_roles() {
+    fn performer_credits_keep_only_primary_and_featured_and_drop_uncorroborated_noise() {
         let entry = info(
             &["Central Cee", "J Hus", "3lackondabeat"],
             "Central Cee",
             "Producer: 3lackondabeat\nComposer: Central Cee",
         );
+        // Without a title feature, description Featured Artist, or performer hint,
+        // only the primary artist survives; with a hint (e.g. from get-catalog),
+        // the credited featured/co-lead artist is preserved while Producer stays dropped.
         assert_eq!(
             performer_credits(&entry, &["Central Cee".to_string()], "SLAUGHTER"),
+            "Central Cee"
+        );
+        assert_eq!(
+            performer_credits(
+                &entry,
+                &["Central Cee".to_string(), "J Hus".to_string()],
+                "SLAUGHTER"
+            ),
             "Central Cee, J Hus"
         );
     }
@@ -3134,6 +3667,96 @@ mod tests {
         assert_eq!(
             performer_credits(&entry, &["DJ Khaled".to_string()], "Song"),
             "DJ Khaled, Central Cee"
+        );
+    }
+
+    #[test]
+    fn performer_credits_drop_aliases_writers_producers_and_channel_handles() {
+        // Legal aliases & unlabeled writers in `artists`, plus non-Topic channel handle
+        let buju = info(
+            &[
+                "Buju Banton",
+                "Capleton",
+                "Richie Spice",
+                "Chad Simpson",
+                "Mark Myrie",
+                "Richell Bonner",
+                "Clifton George Bailey",
+            ],
+            "BujuBantonOfficial",
+            "Producer: Mr. G\nMusic Publisher: Greensleeves Music Publishing",
+        );
+        assert_eq!(
+            performer_credits(&buju, &["Buju Banton".to_string()], "Baba Boom Riddim"),
+            "Buju Banton"
+        );
+
+        // Non-Topic real-name channel ("Donald Glover") must not be injected, while
+        // `Associated Performer: ... feat. ...` preserves primary + featured artists.
+        let gambino = info(
+            &["Childish Gambino", "Jorja Smith", "Amaarae"],
+            "Donald Glover",
+            "Associated Performer: Childish Gambino feat. Jorja Smith & Amaarae\nExecutive Producer, Composer, Lyricist, Producer: Donald Glover",
+        );
+        assert_eq!(
+            performer_credits(&gambino, &[], "In The Night"),
+            "Childish Gambino, Jorja Smith, Amaarae"
+        );
+
+        // Inverted/all-caps alias + Arr: prefix + Topic channel
+        let carlos = info(
+            &["Don Carlos", "CARLOS, DON", "Arr: PALMER, ROBERT"],
+            "Don Carlos - Topic",
+            "",
+        );
+        assert_eq!(
+            performer_credits(&carlos, &[], "Prophecy"),
+            "Don Carlos"
+        );
+
+        // Explicit Main Artist / Featured Artist description lines win even when also Producer
+        let multi = info(
+            &["Vybz Kartel", "Kemar McGregor", "Adidja Azim Palmer", "DJ MAC"],
+            "VybzKartelRadio",
+            "Main Artist: Vybz Kartel\nMain Artist: Kemar McGregor\nProducer: Kemar McGregor\nStudio Producer: DJ MAC\nComposer Lyricist: Adidja Azim Palmer",
+        );
+        assert_eq!(
+            performer_credits(&multi, &[], "Girls Just Want To Have Fun"),
+            "Vybz Kartel, Kemar McGregor"
+        );
+
+        // Plain Associated Performer (session musician) and placeholder Unknown are excluded
+        let session = info(
+            &["UB40", "Unknown"],
+            "UB40",
+            "Associated Performer: Laurence Parry\nComposer: James Brown",
+        );
+        assert_eq!(
+            performer_credits(&session, &[], "One Woman Man (feat. Maxi Priest)"),
+            "UB40, Maxi Priest"
+        );
+    }
+
+    #[test]
+    fn performer_credits_with_ytm_drops_ytm_credited_producers_and_label_handles() {
+        let skeng = info(
+            &["Skeng", "Droptop", "Jah Vinci", "Notnice"],
+            "Skeng",
+            "Producer: Notnice Records\nStudio Producer: Droptop Records\nComposer: Jah Vinci",
+        );
+        assert_eq!(
+            performer_credits_with_ytm(
+                &skeng,
+                &["Skeng".to_string()],
+                &[
+                    "Skeng".to_string(),
+                    "Jah Vinci".to_string(),
+                    "Droptop".to_string(),
+                    "Notnice".to_string(),
+                ],
+                "Seh Feh",
+            ),
+            "Skeng, Jah Vinci"
         );
     }
 
@@ -3166,5 +3789,25 @@ mod tests {
                    ["keep-1", "keep-2"]);
         assert_eq!(kept[0].total_tracks, 2);
         assert_eq!(kept[1].track_number, 2);
+    }
+
+    #[test]
+    fn utf8_case_expansion_does_not_panic_in_clause_strip_or_year() {
+        assert_eq!(
+            strip_featured_artist_clause("İstanbul feat. Guest"),
+            "İstanbul "
+        );
+        assert_eq!(
+            strip_featured_artist_clause("Straße featuring Someone"),
+            "Straße "
+        );
+        assert_eq!(extract_youtube_id("https://www.youtube.com/watch?v="), None);
+
+        let entry = YtDlpFullEntry {
+            release_year: None,
+            release_date: Some("İ2024".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(year_from_full_entry(&entry), Some("İ202".to_string()));
     }
 }

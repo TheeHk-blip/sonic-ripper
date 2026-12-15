@@ -35,13 +35,32 @@ pub async fn analyze_with_hints_and_exclusions(
     hints: &[String],
     excluded_ids: &[String],
 ) -> Result<AnalyzeResult, AppError> {
+    analyze_with_hints_exclusions_and_credits(app, url, hints, excluded_ids, &[]).await
+}
+
+/// Same as `analyze_with_hints_and_exclusions`, plus YTM-credited artist hints
+/// that survive only if they are not contradicted by production/label roles in
+/// the video description.
+pub async fn analyze_with_hints_exclusions_and_credits(
+    app: HostRef,
+    url: String,
+    hints: &[String],
+    excluded_ids: &[String],
+    ytm_credits: &[String],
+) -> Result<AnalyzeResult, AppError> {
     logger::info(format!("[Analyze]: {url}"));
     settings::sync_persisted_youtube_cookies(&app).await;
 
     if !spotify::looks_like_spotify_link(&url) {
         if youtube::looks_like_youtube_playlist(&url) {
-            let (playlist_name, is_album, tracks) =
-                youtube::resolve_youtube_playlist(&app, &url, hints, excluded_ids).await;
+            let (playlist_name, is_album, tracks) = youtube::resolve_youtube_playlist_with_credits(
+                &app,
+                &url,
+                hints,
+                excluded_ids,
+                ytm_credits,
+            )
+            .await;
             if tracks.is_empty() {
                 return Err(AppError::TrackNotFound {
                     title: url.clone(),
@@ -56,7 +75,8 @@ pub async fn analyze_with_hints_and_exclusions(
         }
 
         if youtube::looks_like_youtube_link(&url) {
-            let mut tracks = youtube::resolve_youtube_url(&app, &url, hints).await;
+            let mut tracks =
+                youtube::resolve_youtube_url_with_credits(&app, &url, hints, ytm_credits).await;
             if tracks.is_empty() {
                 return Err(AppError::TrackNotFound {
                     title: url.clone(),
@@ -161,10 +181,13 @@ pub async fn analyze_with_hints_and_exclusions(
 }
 
 fn gen_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("{:x}", nanos % 0xFFFFFFFFFFF)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{:x}-{:x}", nanos % 0xFFFFFFFFFFF, seq)
 }

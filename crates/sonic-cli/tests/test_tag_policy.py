@@ -17,6 +17,7 @@ def load(name, path):
 
 
 batch = load('batch_tag_policy', SRC / 'ytm-artist-batch.py')
+ytm = load('ytm_index_tag_policy', SRC / 'ytm_index.py')
 
 
 class CreditedArtistTagTest(unittest.TestCase):
@@ -46,6 +47,59 @@ class CreditedArtistTagTest(unittest.TestCase):
         self.assertEqual(
             batch.performer_hint_flags(['Central Cee', 'central cee', 'Drake']),
             ['--performer-hint=Central Cee', '--performer-hint=Drake'])
+
+    def test_ytm_credit_flags_are_deduplicated(self):
+        self.assertEqual(
+            batch.ytm_credit_flags(['Skeng', 'skeng', 'Jah Vinci']),
+            ['--ytm-credit=Skeng', '--ytm-credit=Jah Vinci'])
+
+    def test_credited_artists_for_track_splits_ampersands_and_merges_title_features(self):
+        joined, parts = batch.credited_artists_for_track(
+            'John Holt, The Wailers & Sly & Robbie',
+            'Police in Helicopter (feat. Dennis Brown & Unknown)')
+        self.assertEqual(
+            joined, 'John Holt, The Wailers, Sly & Robbie, Dennis Brown')
+        self.assertEqual(
+            parts, ['John Holt', 'The Wailers', 'Sly & Robbie', 'Dennis Brown'])
+
+    def test_ytm_column_extracts_linked_primary_and_featured_artists(self):
+        col = {'musicResponsiveListItemFlexColumnRenderer': {'text': {'runs': [
+            {'text': 'John Holt', 'navigationEndpoint': {'browseEndpoint': {'browseId': 'UC1'}}},
+            {'text': ', '},
+            {'text': 'The Wailers', 'navigationEndpoint': {'browseEndpoint': {'browseId': 'UC2'}}},
+            {'text': ' & '},
+            {'text': 'Sly & Robbie', 'navigationEndpoint': {'browseEndpoint': {'browseId': 'UC3'}}},
+            {'text': ' • '},
+            {'text': '1.2M plays'},
+        ]}}}
+        self.assertEqual(
+            ytm._credited_artists_from_column(col),
+            'John Holt, The Wailers, Sly & Robbie')
+
+    def test_ytm_member_rows_capture_artist_and_skip_play_only_columns(self):
+        data = {'items': [
+            {'musicResponsiveListItemRenderer': {
+                'playlistItemData': {'videoId': 'v1'},
+                'flexColumns': [
+                    {'musicResponsiveListItemFlexColumnRenderer': {'text': {'runs': [{'text': 'Track One'}]}}},
+                    {'musicResponsiveListItemFlexColumnRenderer': {'text': {'runs': [
+                        {'text': 'Central Cee', 'navigationEndpoint': {'browseEndpoint': {'browseId': 'UC1'}}},
+                        {'text': ' & '},
+                        {'text': 'J Hus', 'navigationEndpoint': {'browseEndpoint': {'browseId': 'UC2'}}},
+                    ]}}},
+                ],
+            }},
+            {'musicResponsiveListItemRenderer': {
+                'playlistItemData': {'videoId': 'v2'},
+                'flexColumns': [
+                    {'musicResponsiveListItemFlexColumnRenderer': {'text': {'runs': [{'text': 'Track Two'}]}}},
+                    {'musicResponsiveListItemFlexColumnRenderer': {'text': {'runs': [{'text': '450K plays'}]}}},
+                ],
+            }},
+        ]}
+        rows = ytm._member_rows(data)
+        self.assertEqual(rows[0]['artist'], 'Central Cee, J Hus')
+        self.assertNotIn('artist', rows[1])
 
 
 if __name__ == '__main__':
