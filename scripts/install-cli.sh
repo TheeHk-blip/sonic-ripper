@@ -3,7 +3,7 @@
 set -euo pipefail
 
 REPO="${SONIC_REPO:-TheeHk-blip/sonic-ripper}"
-VERSION="${SONIC_VERSION:-v1.0.7}"
+VERSION="${SONIC_VERSION:-v1.0.8}"
 SIDECAR_TAG="${SONIC_SIDECAR_TAG:-sidecar-binaries-v1}"
 TOOLS_DIR="${SONIC_TOOLS_DIR:-$HOME/.sonic-cli}"
 BIN_DIR="${SONIC_BIN_DIR:-$HOME/.local/bin}"

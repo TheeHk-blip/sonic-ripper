@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 
 $Repo = if ($env:SONIC_REPO) { $env:SONIC_REPO } else { 'TheeHk-blip/sonic-ripper' }
-$Version = if ($env:SONIC_VERSION) { $env:SONIC_VERSION } else { 'v1.0.7' }
+$Version = if ($env:SONIC_VERSION) { $env:SONIC_VERSION } else { 'v1.0.8' }
 $SidecarTag = if ($env:SONIC_SIDECAR_TAG) { $env:SONIC_SIDECAR_TAG } else { 'sidecar-binaries-v1' }
 $ToolsDir = if ($env:SONIC_TOOLS_DIR) { $env:SONIC_TOOLS_DIR } else { Join-Path $env:USERPROFILE '.sonic-cli' }
 $BinDir = if ($env:SONIC_BIN_DIR) { $env:SONIC_BIN_DIR } else { Join-Path $env:USERPROFILE '.local\bin' }

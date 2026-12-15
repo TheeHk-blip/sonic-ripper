@@ -127,7 +127,7 @@ Invoke-WebRequest -Uri https://raw.githubusercontent.com/TheeHk-blip/sonic-rippe
 .\install-cli.ps1
 ```
 
-Set `SONIC_VERSION` to a release that publishes `sonic-cli-<target>` assets (default `v1.0.7`); `SONIC_SIDECAR_TAG` defaults to `sidecar-binaries-v1`. Reopen your terminal after installing.
+Set `SONIC_VERSION` to a release that publishes `sonic-cli-<target>` assets (default `v1.0.8`); `SONIC_SIDECAR_TAG` defaults to `sidecar-binaries-v1`. Reopen your terminal after installing.
 
 `get-catalog` runs `ytm-artist-batch.py` and sets `SONIC_TOOLS_DIR` /
 `SONIC_BINARIES_DIR` for you. See the
