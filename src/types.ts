@@ -44,6 +44,15 @@ export interface DownloadSettings {
   namingPattern?: 'number_artist_title' | 'number_title' | 'artist_title' | 'title';
   embedId3Tags?: boolean;
   folderNamingPattern?: 'album_artist' | 'year_album' | 'album';
+  speedLimitKbps?: number | null;
+  closeToTray?: boolean;
+  minimizeToTray?: boolean;
+}
+
+export interface NetworkStatus {
+  bytesPerSec: number;
+  activeDownloads: number;
+  limitKbps: number | null;
 }
 
 export interface AppErrorPayload {
@@ -67,4 +76,81 @@ export function getErrorCode(err: unknown): string | undefined {
     return typeof code === 'string' ? code : undefined;
   }
   return undefined;
+}
+
+export interface CatalogItem {
+  key: string;
+  kind: 'album' | 'ep' | 'single' | string;
+  title: string;
+  year: string;
+  playlistId?: string | null;
+  videoId?: string | null;
+  explicit: boolean;
+  trackCount: number;
+  status: string;
+  diskLocation?: string | null;
+  wikiMatched: boolean;
+  isDubOrReissue: boolean;
+  recommended: boolean;
+  error?: string | null;
+}
+
+export interface CatalogDiscoverResult {
+  artist: string;
+  displayArtist: string;
+  artistFolder: string;
+  channelId?: string | null;
+  channelName?: string | null;
+  usedCachedIndex: boolean;
+  indexWarning?: string | null;
+  wikiSummary: string;
+  albums: CatalogItem[];
+  singles: CatalogItem[];
+}
+
+export interface CatalogItemOutcome {
+  key: string;
+  title: string;
+  kind: string;
+  status: string;
+  location?: string | null;
+  error?: string | null;
+}
+
+export interface CatalogDownloadResult {
+  artist: string;
+  artistFolder: string;
+  albumsDownloaded: number;
+  albumsSkipped: number;
+  albumsFailed: number;
+  singlesDownloaded: number;
+  singlesSkipped: number;
+  singlesFailed: number;
+  cancelled: boolean;
+  outcomes: CatalogItemOutcome[];
+}
+
+export interface FixTagJob {
+  filePath: string;
+  relativePath: string;
+  title: string;
+  currentArtist: string;
+  newArtist: string;
+  source: string;
+}
+
+export interface FixTagsResult {
+  folder: string;
+  artistName: string;
+  scanned: number;
+  updated: number;
+  unchanged: number;
+  failed: number;
+  avoided: boolean;
+  avoidedReason?: string | null;
+  dryRun: boolean;
+  elapsedSecs: number;
+  savedSecs: number;
+  jobs: FixTagJob[];
+  errors: string[];
 }

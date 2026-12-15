@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { Track } from '../types';
 import { motion } from 'motion/react';
 import { Download, CheckCircle, XCircle, Clock, Play } from 'lucide-react';
@@ -13,7 +14,7 @@ interface TrackRowProps {
   isFolderDownloading?: boolean;
 }
 
-export default function TrackRow({
+function TrackRow({
   track,
   index,
   onDownloadSingle,
@@ -175,3 +176,5 @@ export default function TrackRow({
     </motion.div>
   );
 }
+
+export default memo(TrackRow);

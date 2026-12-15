@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useCallback, useState, useEffect, useMemo, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   AlertCircle,
@@ -11,8 +11,12 @@ import {
   Search,
   ArrowRight,
   X,
+  Disc3,
+  Wrench,
 } from 'lucide-react';
 import SettingsPanel from './components/SettingsPanel';
+import CatalogView from './components/CatalogView';
+import TagFixerView from './components/TagFixerView';
 import MediaPlayer from './components/MediaPlayer';
 import StepProgress, { FlowStep } from './components/StepProgress';
 import { Track, DownloadSettings, getErrorCode, isAppErrorPayload } from './types';
@@ -33,6 +37,7 @@ import TrackRow from './components/TrackRow';
 import TrackListHeader from './components/TrackListHeader';
 import { SpotifyPathfinderSettings } from './components/PathFinderSettings';
 import { ReleaseNotesDialog } from './components/ReleaseNotesDialog';
+import { NetworkSpeedControl } from './components/NetworkSpeedControl';
 
 function friendlyError(err: unknown): string {
   const code = getErrorCode(err);
@@ -86,7 +91,11 @@ function overallTrackProgress(status: string, percent: number): number {
   return Math.min(100, phaseIndex * phaseSpan + (percent / 100) * phaseSpan);
 }
 
+export type AppMode = 'single' | 'catalog' | 'tagfix';
+
 export default function App() {
+  const [appMode, setAppMode] = useState<AppMode>('single');
+  const [tagFixTarget, setTagFixTarget] = useState<{ folder?: string; artist?: string }>({});
   const [step, setStep] = useState<FlowStep>('source');
   const [sourceInput, setSourceInput] = useState('');
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -135,31 +144,58 @@ export default function App() {
   });
 
   useEffect(() => {
-    const unlistenPromise = listen<{
+    type ProgressEvent = {
       trackId: string;
       phase: 'downloading' | 'transcoding' | 'tagging';
       percent: number;
       stream: 'video' | 'audio';
-    }>('track-progress', event => {
-      const { trackId, phase, percent } = event.payload;
-      setTracks(prev =>
-        prev.map(t => (t.id === trackId ? { ...t, status: phase, progress: percent } : t))
-      );
+    };
+    const pending = new Map<string, ProgressEvent>();
+    let rafId: number | null = null;
+    let active = true;
+
+    const flush = () => {
+      rafId = null;
+      if (!active || pending.size === 0) return;
+      const snapshot = new Map(pending);
+      pending.clear();
+      setTracks(prev => {
+        let changed = false;
+        const next = prev.map(t => {
+          const upd = snapshot.get(t.id);
+          if (!upd) return t;
+          if (t.status === upd.phase && t.progress === upd.percent) return t;
+          changed = true;
+          return { ...t, status: upd.phase, progress: upd.percent };
+        });
+        return changed ? next : prev;
+      });
+    };
+
+    const unlistenPromise = listen<ProgressEvent>('track-progress', event => {
+      if (!active) return;
+      pending.set(event.payload.trackId, event.payload);
+      if (rafId === null) {
+        rafId = requestAnimationFrame(flush);
+      }
     }).catch(err => {
       console.error('[track-progress] failed to subscribe to progress events:', err);
       return undefined;
     });
 
     return () => {
+      active = false;
+      if (rafId !== null) cancelAnimationFrame(rafId);
       unlistenPromise.then(unlisten => unlisten?.());
     };
   }, []);
 
   useEffect(() => {
+    let active = true;
     const unlistenPromise = listen<{ completed: number; total: number }>(
       'analyze-progress',
       event => {
-        setAnalyzeProgress(event.payload);
+        if (active) setAnalyzeProgress(event.payload);
       }
     ).catch(err => {
       console.error('[analyze-progress] failed to subscribe to progress events:', err);
@@ -167,14 +203,25 @@ export default function App() {
     });
 
     return () => {
+      active = false;
       unlistenPromise.then(unlisten => unlisten?.());
     };
   }, []);
 
   const cookieTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const browserTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const folderFinishTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const folderCancelRequested = useRef(false);
 
   const hydrated = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      if (cookieTimer.current) clearTimeout(cookieTimer.current);
+      if (browserTimer.current) clearTimeout(browserTimer.current);
+      if (folderFinishTimer.current) clearTimeout(folderFinishTimer.current);
+    };
+  }, []);
 
   useEffect(() => {
     getSettings()
@@ -192,38 +239,36 @@ export default function App() {
       });
   }, []);
 
-  const handleSettingsChange = (next: DownloadSettings) => {
-    const cookiesChanged =
-      next.youtubeCookies !== undefined && next.youtubeCookies !== settings.youtubeCookies;
-    const browserChanged = next.cookiesFromBrowser !== settings.cookiesFromBrowser;
-    setSettings(next);
+  const handleSettingsChange = useCallback(
+    (next: DownloadSettings) => {
+      const cookiesChanged = next.youtubeCookies !== settings.youtubeCookies;
+      const browserChanged = next.cookiesFromBrowser !== settings.cookiesFromBrowser;
+      setSettings(next);
 
-    if (!hydrated.current) return;
-    if (cookiesChanged) {
-      if (cookieTimer.current) clearTimeout(cookieTimer.current);
-      cookieTimer.current = setTimeout(() => {
-        setYoutubeCookies(next.youtubeCookies ?? '').catch(err =>
-          console.error('[App] failed to sync YouTube cookies:', err)
-        );
-      }, 400);
-    }
-    if (browserChanged) {
-      if (browserTimer.current) clearTimeout(browserTimer.current);
-      browserTimer.current = setTimeout(() => {
-        setYoutubeCookiesFromBrowser(next.cookiesFromBrowser ?? '').catch(err =>
-          console.error('[App] failed to sync cookies-from-browser:', err)
-        );
-      }, 400);
-    }
-  };
+      if (!hydrated.current) return;
+      if (cookiesChanged) {
+        if (cookieTimer.current) clearTimeout(cookieTimer.current);
+        cookieTimer.current = setTimeout(() => {
+          setYoutubeCookies(next.youtubeCookies ?? '').catch(err =>
+            console.error('[App] failed to sync YouTube cookies:', err)
+          );
+        }, 400);
+      }
+      if (browserChanged) {
+        if (browserTimer.current) clearTimeout(browserTimer.current);
+        browserTimer.current = setTimeout(() => {
+          setYoutubeCookiesFromBrowser(next.cookiesFromBrowser ?? '').catch(err =>
+            console.error('[App] failed to sync cookies-from-browser:', err)
+          );
+        }, 400);
+      }
+    },
+    [settings.youtubeCookies, settings.cookiesFromBrowser]
+  );
 
-  const handlePlayTrack = (track: Track) => {
-    if (playingTrack?.id === track.id) {
-      setPlayingTrack(null);
-    } else {
-      setPlayingTrack(track);
-    }
-  };
+  const handlePlayTrack = useCallback((track: Track) => {
+    setPlayingTrack(prev => (prev?.id === track.id ? null : track));
+  }, []);
 
   const handleAnalyze = async (e: React.SubmitEvent) => {
     e.preventDefault();
@@ -272,7 +317,13 @@ export default function App() {
     }
   };
 
-  const handleDownloadSingle = async (trackToDownload: Track) => {
+  const settingsRef = useRef(settings);
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
+
+  const handleDownloadSingle = useCallback(async (trackToDownload: Track) => {
+    const s = settingsRef.current;
     setTracks(prev =>
       prev.map(t =>
         t.id === trackToDownload.id
@@ -283,12 +334,12 @@ export default function App() {
 
     try {
       await downloadTrack(trackToDownload, {
-        format: settings.format,
-        bitrate: settings.bitrate,
-        sampleRate: settings.sampleRate,
-        videoQuality: settings.videoQuality,
-        namingPattern: settings.namingPattern || 'artist_title',
-        embedId3Tags: settings.embedId3Tags !== false,
+        format: s.format,
+        bitrate: s.bitrate,
+        sampleRate: s.sampleRate,
+        videoQuality: s.videoQuality,
+        namingPattern: s.namingPattern || 'artist_title',
+        embedId3Tags: s.embedId3Tags !== false,
       });
 
       setTracks(prev =>
@@ -315,15 +366,15 @@ export default function App() {
         )
       );
     }
-  };
+  }, []);
 
-  const handleCancelSingle = async (track: Track) => {
+  const handleCancelSingle = useCallback(async (track: Track) => {
     try {
       await cancelDownload(track.id);
     } catch (err) {
       console.error(`Failed to cancel "${track.title}":`, err);
     }
-  };
+  }, []);
 
   const handleDownloadAll = async () => {
     if (tracks.length === 0) return;
@@ -372,6 +423,7 @@ export default function App() {
   };
 
   const handleCancelBatch = async () => {
+    folderCancelRequested.current = true;
     setIsCancellingBatch(true);
     try {
       await cancelBatch(tracks.map(t => t.id));
@@ -383,6 +435,10 @@ export default function App() {
 
   const handleDownloadToFolder = async () => {
     if (tracks.length === 0) return;
+    if (folderFinishTimer.current) {
+      clearTimeout(folderFinishTimer.current);
+      folderFinishTimer.current = null;
+    }
 
     try {
       const current = await getSettings();
@@ -395,46 +451,50 @@ export default function App() {
       return;
     }
 
+    folderCancelRequested.current = false;
     setIsFolderDownloading(true);
     setError(null);
 
-    const total = tracks.length;
+    const tracksSnapshot = tracks;
+    const settingsSnapshot = settings;
+    const total = tracksSnapshot.length;
     let completedCount = 0;
 
     const collectionName =
       playlistName ||
-      tracks[0]?.album ||
-      tracks[0]?.year ||
-      (tracks[0]?.artist ? `${tracks[0].artist} - Album` : 'Unknown Album');
-    const FOLDER_DOWNLOAD_CONCURRENCY = settings.concurrency ?? 6;
+      tracksSnapshot[0]?.album ||
+      tracksSnapshot[0]?.year ||
+      (tracksSnapshot[0]?.artist ? `${tracksSnapshot[0].artist} - Album` : 'Unknown Album');
+    const FOLDER_DOWNLOAD_CONCURRENCY = settingsSnapshot.concurrency ?? 6;
 
     let nextIndex = 0;
     let stopRequested = false;
 
     const runNext = async (): Promise<void> => {
-      while (!stopRequested) {
+      while (!stopRequested && !folderCancelRequested.current) {
         const i = nextIndex++;
         if (i >= total) return;
 
-        const track = tracks[i];
+        const track = tracksSnapshot[i];
         setTracks(prev =>
           prev.map(t => (t.id === track.id ? { ...t, status: 'scraping', progress: 0 } : t))
         );
 
         try {
           await downloadTrack(track, {
-            format: settings.format,
-            bitrate: settings.bitrate,
-            sampleRate: settings.sampleRate,
-            videoQuality: settings.videoQuality,
-            namingPattern: settings.namingPattern || 'artist_title',
-            embedId3Tags: settings.embedId3Tags !== false,
+            format: settingsSnapshot.format,
+            bitrate: settingsSnapshot.bitrate,
+            sampleRate: settingsSnapshot.sampleRate,
+            videoQuality: settingsSnapshot.videoQuality,
+            namingPattern: settingsSnapshot.namingPattern || 'artist_title',
+            embedId3Tags: settingsSnapshot.embedId3Tags !== false,
             albumFolder: total > 1 ? collectionName : undefined,
             folderNamingPattern: isAlbum
-              ? settings.folderNamingPattern || 'album_artist'
+              ? settingsSnapshot.folderNamingPattern || 'album_artist'
               : undefined,
             albumName: isAlbum ? collectionName : undefined,
             isAlbum: isAlbum,
+            workerShare: Math.min(FOLDER_DOWNLOAD_CONCURRENCY, total),
           });
 
           completedCount++;
@@ -456,7 +516,7 @@ export default function App() {
               t.id === track.id ? { ...t, status: 'failed', progress: 0, error: message } : t
             )
           );
-          if (!settings.skipMissingTracks) {
+          if (!settingsSnapshot.skipMissingTracks) {
             stopRequested = true;
             setError(`Folder download stopped: ${message}`);
             return;
@@ -472,9 +532,12 @@ export default function App() {
 
     setIsCancellingBatch(false);
     setFolderProgressText(
-      `Saved ${completedCount} of ${total} tracks to your configured download folder.`
+      folderCancelRequested.current
+        ? `Cancelled after saving ${completedCount} of ${total} tracks.`
+        : `Saved ${completedCount} of ${total} tracks to your configured download folder.`
     );
-    setTimeout(() => {
+    folderFinishTimer.current = setTimeout(() => {
+      folderFinishTimer.current = null;
       setIsFolderDownloading(false);
       setFolderProgressText('');
     }, 3000);
@@ -512,15 +575,77 @@ export default function App() {
 
   const goToResults = () => setStep('results');
 
+  const handleOpenTagFixer = (folder: string, artistName?: string) => {
+    setTagFixTarget({ folder, artist: artistName });
+    setAppMode('tagfix');
+  };
+
   return (
-    <div className="flex w-full relative p-2.5">
-      <div className="flex flex-col justify-center relative w-full z-10">
-        <div className="sticky top-0 z-20 mb-2 backdrop-blur-2xl rounded-2xl">
-          <StepProgress current={step} />
+    <div className="flex flex-col flex-1 min-h-0 w-full relative">
+      <div className="flex flex-col flex-1 min-h-0 relative w-full z-10">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-2 shrink-0 relative z-30">
+          <div className="flex items-center gap-1.5 bg-charcoal/80 border-2 border-olive rounded-sm p-1 w-fit shrink-0">
+            <button
+              type="button"
+              onClick={() => setAppMode('single')}
+              className={`px-3 py-1.5 rounded-sm text-xs uppercase tracking-wider flex items-center gap-1.5 cursor-pointer transition-colors ${
+                appMode === 'single'
+                  ? 'bg-olive text-gold font-semibold'
+                  : 'text-cream/70 hover:text-cream'
+              }`}
+            >
+              <Search className="size-3.5" />
+              <span>Link / Search</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setAppMode('catalog')}
+              className={`px-3 py-1.5 rounded-sm text-xs uppercase tracking-wider flex items-center gap-1.5 cursor-pointer transition-colors ${
+                appMode === 'catalog'
+                  ? 'bg-olive text-gold font-semibold'
+                  : 'text-cream/70 hover:text-cream'
+              }`}
+            >
+              <Disc3 className="size-3.5" />
+              <span>Artist Catalog</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setAppMode('tagfix')}
+              className={`px-3 py-1.5 rounded-sm text-xs uppercase tracking-wider flex items-center gap-1.5 cursor-pointer transition-colors ${
+                appMode === 'tagfix'
+                  ? 'bg-olive text-gold font-semibold'
+                  : 'text-cream/70 hover:text-cream'
+              }`}
+            >
+              <Wrench className="size-3.5" />
+              <span>Fix Folder Tags</span>
+            </button>
+          </div>
+
+          <NetworkSpeedControl />
         </div>
 
-        <div className="w-full relative h-[83vh] bg-charcoal/70 rounded-sm overflow-hidden">
-          {step === 'source' && (
+        {appMode === 'single' && (
+          <div className="sticky top-0 z-20 mb-2 backdrop-blur-2xl rounded-2xl shrink-0">
+            <StepProgress current={step} />
+          </div>
+        )}
+
+        <div className="w-full relative flex-1 min-h-0 bg-charcoal/70 rounded-sm overflow-hidden">
+          <div className={appMode === 'catalog' ? 'h-full' : 'hidden'}>
+            <CatalogView
+              settings={settings}
+              onSettingsChange={handleSettingsChange}
+              onOpenTagFixer={handleOpenTagFixer}
+            />
+          </div>
+
+          <div className={appMode === 'tagfix' ? 'h-full' : 'hidden'}>
+            <TagFixerView initialFolder={tagFixTarget.folder} initialArtist={tagFixTarget.artist} />
+          </div>
+
+          {appMode === 'single' && step === 'source' && (
             <motion.div
               key="step-source"
               initial={{ opacity: 0 }}
@@ -648,7 +773,7 @@ export default function App() {
             </motion.div>
           )}
 
-          {step === 'configure' && (
+          {appMode === 'single' && step === 'configure' && (
             <motion.div
               key="step-configure"
               initial={{ opacity: 0 }}
@@ -735,7 +860,7 @@ export default function App() {
             </motion.div>
           )}
 
-          {step === 'results' && (
+          {appMode === 'single' && step === 'results' && (
             <motion.div
               key="step-results"
               initial={{ opacity: 0 }}
@@ -748,14 +873,16 @@ export default function App() {
                   <button
                     type="button"
                     onClick={goToConfigure}
-                    className="text-xs bg-olive p-2 scale-98 hover:scale-100 rounded-md uppercase tracking-[0.2em] transition-all duration-300 cursor-pointer"
+                    disabled={isBatchDownloading || isFolderDownloading}
+                    className="text-xs bg-olive p-2 scale-98 hover:scale-100 rounded-md uppercase tracking-[0.2em] transition-all duration-300 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                   >
                     ← Back
                   </button>
                   <button
                     type="button"
                     onClick={goToSource}
-                    className="text-xs p-2 bg-rust scale-98 hover:scale-100 rounded-md uppercase tracking-[0.2em] transition-all duration-300 cursor-pointer"
+                    disabled={isBatchDownloading || isFolderDownloading}
+                    className="text-xs p-2 bg-rust scale-98 hover:scale-100 rounded-md uppercase tracking-[0.2em] transition-all duration-300 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                   >
                     Start over
                   </button>
@@ -785,7 +912,7 @@ export default function App() {
                             type="button"
                             onClick={handleDownloadToFolder}
                             disabled={isBatchDownloading || isFolderDownloading}
-                            className="px-4 py-3 border-2 border-gold hover:bg-gold rounded-md text-xs uppercase tracking-[0.15em] transition-colors duration-300 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent"
+                            className="p-2  border-2 border-gold hover:bg-gold rounded-md text-xs uppercase tracking-[0.15em] transition-colors duration-300 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent"
                             title="Select a directory on your machine to save all tagged audio files directly into that folder"
                           >
                             {isFolderDownloading ? (
@@ -801,7 +928,7 @@ export default function App() {
                             type="button"
                             onClick={handleDownloadAll}
                             disabled={isBatchDownloading || isFolderDownloading}
-                            className="px-4 py-3 border-2 border-rust hover:bg-rust text-xs rounded-md uppercase tracking-[0.2em] transition-colors duration-300 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent"
+                            className="p-2 border-2 border-rust hover:bg-rust text-xs rounded-md uppercase tracking-[0.2em] transition-colors duration-300 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent"
                             title="Download a single .ZIP archive containing all tagged tracks and folders"
                           >
                             {isBatchDownloading ? (
@@ -882,7 +1009,7 @@ export default function App() {
                       const track = tracks[index];
                       if (!track) return null;
                       return (
-                        <div key={track.id} data-index={index} ref={measureElement}>
+                        <div key={`${track.id}-${index}`} data-index={index} ref={measureElement}>
                           <TrackRow
                             track={track}
                             index={index}

@@ -12,8 +12,11 @@ cURL copy are stored here. The response renderer format is the same one the
 web app uses, so IDs are exact music.youtube.com video/playlist IDs.
 """
 import hashlib
+import http.client
 import json
+import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -61,17 +64,75 @@ def safe_call(job):
         return False, exc
 
 
-def load_cookies(path=None):
-    """Read a Netscape cookie file into a name -> value dict."""
+def _parse_cookies(text, include_expired=False):
+    """Parse Netscape cookie lines into a name -> value dict."""
     ck = {}
-    p = Path(path) if path else COOKIE_FILE
-    for line in p.read_text(encoding='utf-8', errors='replace').splitlines():
-        if not line or line.startswith('#'):
+    now = time.time()
+    for line in text.splitlines():
+        if not line:
+            continue
+        if line.startswith('#HttpOnly_'):
+            line = line[len('#HttpOnly_'):]
+        elif line.startswith('#'):
             continue
         fields = line.split('\t')
-        if len(fields) >= 7:
-            ck[fields[5].strip()] = fields[6].strip()
+        if len(fields) < 7:
+            continue
+        name = fields[5].strip()
+        if not name:
+            continue
+        if not include_expired:
+            try:
+                expires = int(fields[4].strip())
+            except ValueError:
+                expires = 0
+            if expires > 0 and expires <= now:
+                continue
+        ck[name] = fields[6].strip()
     return ck
+
+
+def load_cookies(path=None):
+    """Read non-expired cookies from a Netscape cookie file into a dict."""
+    p = Path(path).expanduser() if path else Path(COOKIE_FILE).expanduser()
+    try:
+        raw = p.read_text(encoding='utf-8', errors='replace')
+    except FileNotFoundError as exc:
+        raise YtmError(
+            f'YouTube Music cookies file not found: {p}. '
+            f'Export a signed-in music.youtube.com cookies.txt file there, '
+            f'or set YTM_COOKIE_FILE / --cookies to the correct path.') from exc
+    except OSError as exc:
+        raise YtmError(
+            f'Could not read YouTube Music cookies file: {p} ({exc})') from exc
+    return _parse_cookies(raw)
+
+
+def require_authenticated_cookies(path=None):
+    """Fail early with a friendly message when YTM cookies are missing/invalid."""
+    p = Path(path).expanduser() if path else Path(COOKIE_FILE).expanduser()
+    try:
+        raw = p.read_text(encoding='utf-8', errors='replace')
+    except FileNotFoundError as exc:
+        raise YtmError(
+            f'YouTube Music cookies file not found: {p}. '
+            f'Export a signed-in music.youtube.com cookies.txt file there, '
+            f'or set YTM_COOKIE_FILE / --cookies to the correct path.') from exc
+    except OSError as exc:
+        raise YtmError(
+            f'Could not read YouTube Music cookies file: {p} ({exc})') from exc
+    cookies = _parse_cookies(raw)
+    if not cookies.get('SAPISID'):
+        raw_cookies = _parse_cookies(raw, include_expired=True)
+        if raw_cookies.get('SAPISID'):
+            raise YtmError(
+                f'YouTube Music cookies have expired: {p}. '
+                f'Export fresh cookies while signed in to music.youtube.com.')
+        raise YtmError(
+            f'YouTube Music cookies are not authenticated: {p}. '
+            f'The file must include a logged-in SAPISID cookie from music.youtube.com. '
+            f'Export fresh cookies while signed in, or set YTM_COOKIE_FILE / --cookies to the correct path.')
+    return cookies
 
 
 def _auth(cookies):
@@ -92,7 +153,7 @@ def _auth(cookies):
     return ' '.join(parts)
 
 
-def api(endpoint, extra, timeout=90, cookies=None):
+def api(endpoint, extra, timeout=90, cookies=None, retries=3):
     """POST to a youtubei/v1 endpoint with a minimal WEB_REMIX context."""
     ck = cookies if cookies is not None else load_cookies()
     body = {'context': {'client': {
@@ -107,22 +168,38 @@ def api(endpoint, extra, timeout=90, cookies=None):
         'X-Origin': ORIGIN,
         'Origin': ORIGIN,
         'Referer': ORIGIN + '/',
-        'X-Youtube-Bootstrap-Logged-In': 'true',
-        'X-Goog-AuthUser': '0',
-        'Authorization': _auth(ck),
-        'Cookie': '; '.join(f'{k}={v}' for k, v in ck.items()),
         'User-Agent': UA,
     }
+    auth = _auth(ck)
+    if auth:
+        headers['X-Youtube-Bootstrap-Logged-In'] = 'true'
+        headers['X-Goog-AuthUser'] = '0'
+        headers['Authorization'] = auth
+    if ck:
+        headers['Cookie'] = '; '.join(f'{k}={v}' for k, v in ck.items())
     url = f'{ORIGIN}/youtubei/v1/{endpoint}?prettyPrint=false'
-    req = urllib.request.Request(url, data=json.dumps(body).encode(),
-                                 headers=headers, method='POST')
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
-            return json.loads(response.read())
-    except urllib.error.HTTPError as exc:
-        raise YtmError(f'{endpoint}: HTTP {exc.code}') from exc
-    except (urllib.error.URLError, TimeoutError) as exc:
-        raise YtmError(f'{endpoint}: {exc}') from exc
+    last_exc = None
+    for attempt in range(retries + 1):
+        req = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                     headers=headers, method='POST')
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                return json.loads(response.read().decode('utf-8'))
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            # Retry transient server/rate-limit failures.
+            if exc.code in (429, 500, 502, 503, 504) and attempt < retries:
+                time.sleep(min(2 ** attempt, 5))
+                continue
+            raise YtmError(f'{endpoint}: HTTP {exc.code}') from exc
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException,
+                OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            last_exc = exc
+            if attempt < retries:
+                time.sleep(min(2 ** attempt, 5))
+                continue
+            raise YtmError(f'{endpoint}: {exc}') from exc
+    raise YtmError(f'{endpoint}: {last_exc}')
 
 
 def text(obj):
@@ -157,8 +234,11 @@ def normkey(s, artist=''):
     s = re.sub(r'\([^)]*\)', '', s)
     s = s.replace('&', ' and ').replace("'", '').replace('’', '')
     s = re.sub(r'\b(?:pt|part)\s*\d+\b', '', s)
-    s = re.sub(r'[^a-z0-9]+', ' ', s)
-    return ' '.join(s.split())
+    ascii_key = ' '.join(re.sub(r'[^a-z0-9]+', ' ', s).split())
+    if ascii_key:
+        return ascii_key
+    uni = ''.join(ch if ch.isalnum() else ' ' for ch in s)
+    return ' '.join(uni.split())
 
 
 def artist_browse_id(artist):
@@ -211,6 +291,116 @@ def _songs_playlist(data):
     return None, None
 
 
+_PROTECTED_ARTIST_NAMES = (
+    r'Bob Marley\s*&\s*The Wailers',
+    r'Chaka Demus\s*&\s*Pliers',
+    r'Clinton Fearon\s*&\s*Boogie Brown Band',
+    r'Brick\s*&\s*Lace',
+    r'Krept\s*&\s*Konan',
+    r'Young T\s*&\s*Bugsey',
+    r'Pete\s*&\s*Bas',
+    r'Sly\s*&\s*Robbie',
+    r'Sly\s*&\s*The Family Stone',
+    r'Toots\s*(?:&|and)\s*The Maytals',
+    r'Earth,\s*Wind\s*&\s*Fire',
+    r'Tyler,\s*The Creator',
+    r'Ashford\s*&\s*Simpson',
+    r'Hall\s*&\s*Oates',
+    r'Simon\s*&\s*Garfunkel',
+    r'Gladys Knight\s*&\s*The Pips',
+    r'Kool\s*&\s*The Gang',
+    r'Crosby,\s*Stills,\s*Nash\s*&\s*Young',
+    r'Huey Lewis\s*&\s*The News',
+    r'Tom Petty\s*(?:&|and)\s*The Heartbreakers',
+    r'Florence\s*\+\s*The Machine',
+    r'Florence\s*&\s*The Machine',
+)
+_PROTECTED_ARTIST_PATTERNS = tuple(
+    re.compile(p, re.IGNORECASE) for p in _PROTECTED_ARTIST_NAMES
+)
+_PLACEHOLDER_ARTISTS = {
+    'unknown', 'various', 'various artists', 'none', 'n/a', 'copyright control',
+}
+_NON_ARTIST_COLUMN_RE = re.compile(
+    r'^(?:\d[\d.,]*[KMB]?\s+plays|\d+:\d{2}(?::\d{2})?|(?:19|20)\d{2}|'
+    r'song|video|album|ep|single)$',
+    re.IGNORECASE,
+)
+
+
+def _split_unlinked_artists(raw):
+    """Split a plain artist string on commas and ampersands, preserving bands."""
+    value = (raw or '').strip()
+    if not value:
+        return []
+    value = re.sub(r'\s*•\s*.*$', '', value).strip()
+    value = re.sub(r'\s+\d[\d.,]*[KMB]?\s+plays.*$', '', value,
+                   flags=re.IGNORECASE).strip()
+    if not value or _NON_ARTIST_COLUMN_RE.match(value):
+        return []
+    held = {}
+    work = value
+    for i, pattern in enumerate(_PROTECTED_ARTIST_PATTERNS):
+        def keep(match, i=i):
+            token = f'<<PROTECTED_{i}>>'
+            held[token] = re.sub(r'\s+', ' ', match.group(0)).strip()
+            return token
+        work = pattern.sub(keep, work)
+    parts = re.split(r'\s*(?:,|\s&\s|\bfeat\.?\s+|\bft\.?\s+|\bfeaturing\s+)\s*',
+                     work, flags=re.IGNORECASE)
+    out = []
+    for part in parts:
+        for token, orig in held.items():
+            part = part.replace(token, orig)
+        part = part.strip(' ,&')
+        if part and part.casefold() not in _PLACEHOLDER_ARTISTS:
+            out.append(part)
+    return out
+
+
+def _dedupe_artists(names):
+    out, seen = [], set()
+    for name in names:
+        clean = str(name or '').strip()
+        key = clean.casefold()
+        if clean and key not in _PLACEHOLDER_ARTISTS and key not in seen:
+            seen.add(key)
+            out.append(clean)
+    return out
+
+
+def _credited_artists_from_column(col):
+    """Extract clean comma-separated primary + featured artists from flexColumns[1]."""
+    text_obj = (col or {}).get('musicResponsiveListItemFlexColumnRenderer', {}).get('text')
+    if isinstance(text_obj, dict) and isinstance(text_obj.get('runs'), list):
+        names = []
+        for run in text_obj['runs']:
+            if not isinstance(run, dict):
+                continue
+            chunk = str(run.get('text') or '').strip()
+            if not chunk:
+                continue
+            if '•' in chunk:
+                before = chunk.split('•', 1)[0].strip()
+                if before and not _NON_ARTIST_COLUMN_RE.match(before):
+                    if run.get('navigationEndpoint'):
+                        names.append(before)
+                    else:
+                        names.extend(_split_unlinked_artists(before))
+                break
+            if run.get('navigationEndpoint'):
+                if not _NON_ARTIST_COLUMN_RE.match(chunk):
+                    names.append(chunk)
+                continue
+            if _NON_ARTIST_COLUMN_RE.match(chunk):
+                break
+            if re.fullmatch(r'[,&•\s]+|(?:and|feat\.?|ft\.?|featuring)', chunk, re.I):
+                continue
+            names.extend(_split_unlinked_artists(chunk))
+        return ', '.join(_dedupe_artists(names))
+    return ', '.join(_dedupe_artists(_split_unlinked_artists(text(text_obj))))
+
+
 def _songs_from(data, artist):
     """Extract (key, videoId, title, artist, explicit) rows from song lists."""
     rows = []
@@ -224,12 +414,7 @@ def _songs_from(data, artist):
             continue
         title = text(columns[0].get('musicResponsiveListItemFlexColumnRenderer', {})
                      .get('text')).strip()
-        credited = ''
-        if len(columns) > 1:
-            credited = text(columns[1].get('musicResponsiveListItemFlexColumnRenderer', {})
-                            .get('text')).strip()
-            credited = re.sub(r'\s+\d[\d.,]*\s+plays.*$', '', credited,
-                              flags=re.IGNORECASE).strip()
+        credited = _credited_artists_from_column(columns[1]) if len(columns) > 1 else ''
         key = normkey(title, artist)
         if key:
             rows.append((key, vid, title, credited, _explicit(item)))
@@ -237,11 +422,57 @@ def _songs_from(data, artist):
 
 
 def _watch_endpoint(item):
-    """The play button on a release tile carries the exact video/playlist IDs."""
+    """The play button on a release tile carries the exact video/playlist IDs.
+
+    A signed-in WEB_REMIX response puts them on `watchEndpoint`. When the
+    request is effectively signed out (missing, stale or rejected cookies)
+    YouTube serves the same tile with `watchPlaylistEndpoint` instead and no
+    video id. Accept both so an unauthenticated index still has the exact
+    playlist ID instead of turning every album into an unresolved search.
+    """
     overlay = item.get('thumbnailOverlay') or {}
     overlay = overlay.get('musicItemThumbnailOverlayRenderer', {}).get('content', {})
     play = overlay.get('musicPlayButtonRenderer', {}).get('playNavigationEndpoint', {})
-    return play.get('watchEndpoint') or {}
+    watch = play.get('watchEndpoint') or {}
+    if not watch.get('playlistId'):
+        fallback = play.get('watchPlaylistEndpoint') or {}
+        if fallback.get('playlistId'):
+            watch = {**watch, 'playlistId': fallback['playlistId']}
+    return watch
+
+
+def missing_playlist_keys(index):
+    """Release keys that have a browse ID but no usable playlist ID."""
+    albums = (index or {}).get('albums') or {}
+    return [key for key, release in albums.items()
+            if release.get('browseId') and not release.get('playlistId')]
+
+
+def release_id_warning(index):
+    """Explain why an index would fall back to unreliable search resolution.
+
+    Returns None when every indexed release has a playlist ID. The signed-out
+    layout is still usable (the playlist ID is recovered from
+    `watchPlaylistEndpoint`), but it is a reliable sign that the cookie file
+    was missing or stale, so callers should tell the user to refresh it.
+    """
+    albums = (index or {}).get('albums') or {}
+    if not albums:
+        return None
+    missing = missing_playlist_keys(index)
+    if missing:
+        return (f'{len(missing)}/{len(albums)} indexed release(s) have no '
+                'playlist ID; the YTM index is incomplete and search fallback '
+                'would be used. Refresh cookies, then rebuild with '
+                '--refresh-index.')
+    signed_out = sum(1 for release in albums.values()
+                     if release.get('playlistId') and not release.get('videoId'))
+    if signed_out:
+        return (f'YouTube Music returned signed-out album tiles for '
+                f'{signed_out}/{len(albums)} release(s); cookies may be missing '
+                'or stale. Playlist IDs were recovered, but refresh cookies '
+                'and rebuild with --refresh-index for complete metadata.')
+    return None
 
 
 def _explicit(item):
@@ -368,7 +599,7 @@ def _release_entries_from_chain(data, artist, default_kind=''):
     entries = []
     seen = set()
     page = data
-    while True:
+    for _ in range(50):
         entries.extend(_release_entries(page, artist, default_kind))
         token = _continuation_token(page)
         if not token or token in seen:
@@ -414,6 +645,8 @@ def _apply_songs(entries, tracks, videos, artist):
     for key, video_id, title, credited, explicit in entries:
         _add_video(videos, video_id, {
             'title': title, 'artist': credited, 'explicit': explicit})
+        if video_id and credited:
+            videos[video_id]['artist'] = credited
         if video_id and key not in tracks:
             tracks[key] = {'videoId': video_id, 'title': title,
                            'artist': credited, 'explicit': explicit}
@@ -675,6 +908,10 @@ def build(artist, note=print, channel=None):
             _merge_release(albums, key, release)
         say(f'index: channel added {len(albums) - before} release(s)')
 
+    warning = release_id_warning({'albums': albums})
+    if warning:
+        say(f'index: warning: {warning}')
+
     # tracks is keyed by normalized title (for title lookups); videos is keyed
     # by exact videoId so clean/explicit versions of the same title stay apart.
     tracks, videos = {}, {}
@@ -770,7 +1007,16 @@ def load(path, max_age=7 * 86400):
 def save(path, index):
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(index, ensure_ascii=False, indent=1), encoding='utf-8')
+    tmp = p.with_name(f'.{p.name}.{os.getpid()}.{threading.get_ident()}.tmp')
+    try:
+        tmp.write_text(json.dumps(index, ensure_ascii=False, indent=1), encoding='utf-8')
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _member_rows(data):
@@ -785,8 +1031,11 @@ def _member_rows(data):
         columns = item.get('flexColumns') or []
         title = text(columns[0].get('musicResponsiveListItemFlexColumnRenderer', {})
                      .get('text')).strip() if columns else ''
-        rows.append({'videoId': vid, 'title': title,
-                     'explicit': _explicit(item)})
+        artist = _credited_artists_from_column(columns[1]) if len(columns) > 1 else ''
+        row = {'videoId': vid, 'title': title, 'explicit': _explicit(item)}
+        if artist:
+            row['artist'] = artist
+        rows.append(row)
     return rows
 
 
@@ -811,12 +1060,20 @@ def fetch_release_members(index, keys=None, note=None, workers=DISCOVERY_WORKERS
         return members
 
     def job(key, entry):
-        data = api('browse', {'browseId': entry['browseId']})
-        return key, entry, _member_rows(data)
+        try:
+            data = api('browse', {'browseId': entry['browseId']})
+            return key, entry, _member_rows(data), None
+        except YtmError as exc:
+            return key, entry, None, exc
 
     results = parallel_map([lambda key=key, entry=entry: job(key, entry)
                             for key, entry in missing], workers=workers)
-    for key, entry, rows in results:
+    for key, entry, rows, err in results:
+        if err is not None:
+            if note:
+                note(f'index: {entry.get("title") or key}: '
+                     f'could not refresh member tracks ({err})')
+            continue
         members[key] = rows
         if note:
             note(f'index: {entry.get("title") or key}: '
@@ -838,27 +1095,42 @@ def refresh_release_members(index, keys=None, note=None, workers=DISCOVERY_WORKE
         return index.setdefault('members', {})
 
     def job(key, entry):
-        data = api('browse', {'browseId': entry['browseId']})
-        return key, entry, _member_rows(data)
+        try:
+            data = api('browse', {'browseId': entry['browseId']})
+            return key, entry, _member_rows(data), None
+        except YtmError as exc:
+            return key, entry, None, exc
 
     results = parallel_map(
         [lambda key=key, entry=albums[key]: job(key, entry) for key in keys],
         workers=workers)
     members = index.setdefault('members', {})
-    for key, entry, rows in results:
+    for key, entry, rows, err in results:
+        if err is not None:
+            if note:
+                note(f'index: {entry.get("title") or key}: '
+                     f'could not refresh member tracks ({err})')
+            continue
         current = [row for row in (members.get(key) or [])
                    if row.get('videoId') or row.get('title')]
-        seen = {(row.get('videoId'), row.get('title')) for row in current}
+        by_identity = {(row.get('videoId'), row.get('title')): row for row in current}
+        seen = set(by_identity)
         merged = list(current)
         added = 0
+        updated = False
         for row in rows:
             identity = (row.get('videoId'), row.get('title'))
             if identity in seen:
+                existing = by_identity[identity]
+                if not existing.get('artist') and row.get('artist'):
+                    existing['artist'] = row['artist']
+                    updated = True
                 continue
             merged.append(row)
+            by_identity[identity] = row
             seen.add(identity)
             added += 1
-        if added or len(merged) != len(members.get(key) or []):
+        if added or updated or len(merged) != len(members.get(key) or []):
             members[key] = merged
         if note and added:
             note(f'index: {entry.get("title") or key}: '

@@ -22,6 +22,7 @@ $PyScripts = @(
   'opus_settags.py'
   'opus_retag.py'
   'normalize_ampersand_tags.py'
+  'fix_artist_tags.py'
 )
 
 function Write-Step([string]$Message) {

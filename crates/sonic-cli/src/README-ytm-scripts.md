@@ -275,13 +275,13 @@ per-item search resolver.
   defence and records `skipped-album-track` / `skipped-ep-track`. YTM sometimes
   gives the standalone single a different video ID from the copy inside the
   album/EP, so title matching is used as well as exact IDs.
-- The `artist` tag is left to sonic-core's YTM enrichment, which keeps only
-  performers as one comma-separated value (for example `Drake, Central Cee`).
-  Writer/producer/composer/DJ credits and legal-name-style credits such as
-  `A. Graham` are dropped. The requested artist is passed as a protected hint,
-  and album downloads also protect the album artist, so neither can be filtered
-  out. No `ALBUMARTIST` tag is added; folder and single filenames still use the
-  requested artist.
+- The `artist` tag carries only primary and featured performers as one
+  comma-separated value (for example `Drake, Central Cee`). When a track is
+  present in the YTM artist index, `get-catalog` passes YTM's credited
+  performers directly via `--tag` / `--track-tag` and `--performer-hint`;
+  otherwise `sonic-core` filters `yt-dlp` metadata to primary + featured
+  artists and drops writers, producers, engineers, channel handles, and legal
+  aliases. No `ALBUMARTIST` tag is added.
 - Every downloaded file gets `RELEASE_TYPE`, `MUSICBRAINZ_ALBUMTYPE`,
   `EXPLICIT` (`1`/`0`) and `ITUNESADVISORY` (`1`/`2`) tags. The explicit flag is
   keyed by exact video ID, so a clean and an explicit version of the same title
@@ -481,3 +481,30 @@ skips singles already present on downloaded albums.
 ```bash
 /path/to/tools/opus_settags.py input.opus output.opus 'artist=ARTIST' 'title=TITLE'
 ```
+
+## Fix artist tags (`fix-artist-tags`)
+
+`fix-artist-tags` (launcher for `fix_artist_tags.py`) cleans up `artist` metadata
+tags across an existing artist library folder using the same primary + featured
+performer rules as `sonic-core` and `get-catalog`:
+
+1. Local `<artist>.json` state + `<artist>-ytm-index.json` (YTM primary + featured credits)
+2. Local `yt-info` disk cache (`SONIC_INFO_CACHE_DIR`), filtered with `sonic-core` performer rules
+3. Optional YTM index / member lookup only when cheaper than re-downloading
+4. Safe local cleanup of unambiguous noise (legal initials, role prefixes, placeholders, inverted aliases, ampersand normalization, and title `feat.` credits)
+
+```bash
+fix-artist-tags "/path/to/Music/Buju Banton" --dry-run
+fix-artist-tags "/path/to/Music/Buju Banton"
+fix-artist-tags "/path/to/Music/Buju Banton" --offline --strict
+```
+
+Common flags:
+
+- `--dry-run`: preview planned `artist` tag changes without modifying files
+- `--offline`: use local caches and rules only (no YouTube Music lookups)
+- `--no-refresh-index`: reuse cached `ytm-index.json` without refreshing from YTM
+- `--strict`: for uncached multi-artist tags, keep only primary + title `(feat. ...)`
+- `--force-ytm`: run YTM index refresh even if the cost guard would skip it
+- `--artist NAME`: override the artist name (defaults to the folder name)
+- `--workers N`: parallel `ffprobe`/retag workers (default `8`)

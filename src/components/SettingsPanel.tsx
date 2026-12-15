@@ -1,7 +1,22 @@
 import { useEffect, useState } from 'react';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { DownloadSettings, AudioFormat, Bitrate } from '../types';
 import { Settings, FileAudio, Disc, FileVideo, FolderOpen, RefreshCw } from 'lucide-react';
-import { getSettings, pickDownloadFolder, setYtdlpClients } from '../lib/api';
+import {
+  getSettings,
+  pickDownloadFolder,
+  setSpeedLimitKbps,
+  setTrayBehavior,
+  setYtdlpClients,
+  type AppSettings,
+} from '../lib/api';
+import {
+  formatSpeedLimitKbps,
+  MAX_SPEED_LIMIT_KBPS,
+  MIN_SPEED_LIMIT_KBPS,
+  parseCustomSpeedLimitKbps,
+  SPEED_LIMIT_PRESETS,
+} from '../lib/network';
 
 interface SettingsPanelProps {
   settings: DownloadSettings;
@@ -51,24 +66,101 @@ export default function SettingsPanel({ settings, onChange }: SettingsPanelProps
   const [clientDraft, setClientDraft] = useState(''); // text being edited
   const [clientError, setClientError] = useState<string | null>(null);
   const [clientSaving, setClientSaving] = useState(false);
+  const [speedLimitKbpsState, setSpeedLimitKbpsState] = useState<number | null>(null);
+  const [speedDraft, setSpeedDraft] = useState('');
+  const [speedError, setSpeedError] = useState<string | null>(null);
+  const [speedSaving, setSpeedSaving] = useState(false);
+  const [closeToTray, setCloseToTray] = useState(true);
+  const [minimizeToTray, setMinimizeToTray] = useState(false);
   const hasPastedCookies = !!settings.youtubeCookies?.trim();
 
   useEffect(() => {
+    let active = true;
+    let unlisten: UnlistenFn | undefined;
+
+    const applyAppSettings = (s: AppSettings) => {
+      setDownloadFolder(s.downloadFolder);
+      setClientSpec(s.ytdlpClients ?? '');
+      setClientDraft(s.ytdlpClients ?? '');
+      const limit = s.speedLimitKbps ?? null;
+      setSpeedLimitKbpsState(limit);
+      setSpeedDraft(limit ? String(limit) : '');
+      setCloseToTray(s.closeToTray ?? true);
+      setMinimizeToTray(s.minimizeToTray ?? false);
+    };
+
     getSettings()
       .then(s => {
-        setDownloadFolder(s.downloadFolder);
-        setClientSpec(s.ytdlpClients ?? '');
-        setClientDraft(s.ytdlpClients ?? '');
+        if (active) applyAppSettings(s);
       })
-      .catch(() => setDownloadFolder(null))
-      .finally(() => setFolderLoading(false));
+      .catch(() => {
+        if (active) setDownloadFolder(null);
+      })
+      .finally(() => {
+        if (active) setFolderLoading(false);
+      });
+
+    listen<AppSettings>('settings-updated', event => {
+      if (active) applyAppSettings(event.payload);
+    })
+      .then(fn => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      unlisten?.();
+    };
   }, []);
+
+  const saveSpeedLimit = async (limit: number | null) => {
+    setSpeedSaving(true);
+    setSpeedError(null);
+    try {
+      const saved = await setSpeedLimitKbps(limit);
+      const next = saved.speedLimitKbps ?? null;
+      setSpeedLimitKbpsState(next);
+      setSpeedDraft(next ? String(next) : '');
+    } catch (e) {
+      setSpeedError(e instanceof Error ? e.message : 'Could not save speed limit.');
+    } finally {
+      setSpeedSaving(false);
+    }
+  };
+
+  const applyCustomSpeedLimit = () => {
+    const parsed = parseCustomSpeedLimitKbps(speedDraft);
+    if (!parsed.ok) {
+      setSpeedError(parsed.error);
+      return;
+    }
+    saveSpeedLimit(parsed.value);
+  };
+
+  const toggleTraySetting = async (patch: { closeToTray?: boolean; minimizeToTray?: boolean }) => {
+    const nextClose = patch.closeToTray ?? closeToTray;
+    const nextMin = patch.minimizeToTray ?? minimizeToTray;
+    setCloseToTray(nextClose);
+    setMinimizeToTray(nextMin);
+    try {
+      await setTrayBehavior({ closeToTray: nextClose, minimizeToTray: nextMin });
+    } catch (e) {
+      console.error('Failed to save tray behavior:', e);
+    }
+  };
 
   const handleChangeFolder = async () => {
     setFolderPicking(true);
     try {
       const result = await pickDownloadFolder();
       if (result) setDownloadFolder(result.downloadFolder);
+    } catch (err) {
+      console.error('Failed to pick download folder:', err);
     } finally {
       setFolderPicking(false);
     }
@@ -178,7 +270,7 @@ export default function SettingsPanel({ settings, onChange }: SettingsPanelProps
                   type="button"
                   onClick={() => handleFormatChange(f.value)}
                   className={`flex flex-col items-start p-4 rounded-md text-left transition-all duration-300 cursor-pointer ${
-                    active ? 'bg-olive' : 'bg-charcoal scale-98'
+                    active ? 'bg-olive' : 'bg-charcoal hover:bg-gold/20'
                   }`}
                 >
                   {f.value === 'mp4' ? (
@@ -204,7 +296,7 @@ export default function SettingsPanel({ settings, onChange }: SettingsPanelProps
             {isVideoFormat ? 'Video Quality / Resolution' : 'Audio Quality (Bitrate)'}
           </label>
           {isVideoFormat ? (
-            <div className="space-y-3">
+            <div className="gap-3 grid grid-cols-2">
               {videoQualities.map(vq => {
                 const active = (settings.videoQuality || 'best') === vq.value;
                 return (
@@ -213,8 +305,8 @@ export default function SettingsPanel({ settings, onChange }: SettingsPanelProps
                     id={`btn-video-quality-${vq.value}`}
                     type="button"
                     onClick={() => onChange({ ...settings, videoQuality: vq.value })}
-                    className={`w-full flex items-center justify-between p-3.5 rounded-md border-2 border-gold text-left transition-all duration-300 cursor-pointer ${
-                      active ? '' : 'scale-98 opacity-70 hover:opacity-100'
+                    className={`w-full flex items-center justify-between p-3.5 rounded-md text-left transition-all duration-300 cursor-pointer ${
+                      active ? 'bg-olive' : 'bg-charcoal hover:text-gold'
                     }`}
                   >
                     <div>
@@ -246,7 +338,7 @@ export default function SettingsPanel({ settings, onChange }: SettingsPanelProps
               </p>
             </div>
           ) : (
-            <div className="space-y-3">
+            <div className="gap-3 grid grid-cols-2">
               {bitrates
                 .filter(b => b.value !== 'lossless')
                 .map(b => {
@@ -257,10 +349,8 @@ export default function SettingsPanel({ settings, onChange }: SettingsPanelProps
                       id={`btn-bitrate-${b.value}`}
                       type="button"
                       onClick={() => handleBitrateChange(b.value)}
-                      className={`w-full flex items-center justify-between p-3.5 rounded-md border-2 text-left transition-all duration-300 cursor-pointer ${
-                        active
-                          ? 'border-gold scale-100'
-                          : 'border-rust opacity-70 hover:opacity-100 scale-98'
+                      className={`w-full flex items-center justify-between p-3.5 rounded-md text-left transition-all duration-300 cursor-pointer ${
+                        active ? 'bg-olive' : 'bg-charcoal hover:text-gold'
                       }`}
                     >
                       <div>
@@ -273,7 +363,7 @@ export default function SettingsPanel({ settings, onChange }: SettingsPanelProps
                       </div>
                       <div
                         className={`w-4 h-4 rounded-full flex items-center justify-center ${
-                          active ? 'bg-gold' : 'border'
+                          active ? 'bg-gold' : ''
                         }`}
                       >
                         {active && <div className="w-1.5 h-1.5 bg-black rounded-full" />}
@@ -303,8 +393,8 @@ export default function SettingsPanel({ settings, onChange }: SettingsPanelProps
                       onClick={() =>
                         onChange({ ...settings, sampleRate: sr.value as '44100' | '48000' })
                       }
-                      className={`flex flex-col items-start p-3 rounded-md border-2 text-left transition-all duration-300 cursor-pointer ${
-                        active ? 'border-gold' : 'scale-98'
+                      className={`flex flex-col items-start p-3 rounded-md text-left transition-all duration-300 cursor-pointer ${
+                        active ? 'bg-olive' : 'bg-charcoal hover:text-gold'
                       }`}
                     >
                       <span className="text-xs font-bold tracking-tight">{sr.label}</span>
@@ -367,14 +457,14 @@ export default function SettingsPanel({ settings, onChange }: SettingsPanelProps
                     namingPattern: pattern.id,
                   })
                 }
-                className={`p-3 text-left border-2 rounded-md transition-all flex flex-col justify-between ${
+                className={`p-3 text-left rounded-md transition-all flex flex-col justify-between ${
                   (settings.namingPattern || 'artist_title') === pattern.id
-                    ? 'border-rust'
-                    : 'scale-98 opacity-70 hover:opacity-100'
+                    ? 'bg-olive'
+                    : 'bg-charcoal hover:text-gold'
                 }`}
               >
                 <span
-                  className={`text-xs font-bold tracking-tight ${settings.namingPattern === pattern.id ? 'text-rust' : ''} `}
+                  className={`text-xs font-bold tracking-tight ${settings.namingPattern === pattern.id ? 'text-gold' : ''} `}
                 >
                   {pattern.label}
                 </span>
@@ -423,14 +513,14 @@ export default function SettingsPanel({ settings, onChange }: SettingsPanelProps
                     folderNamingPattern: pattern.id,
                   })
                 }
-                className={`p-3 text-left border-2 rounded-md transition-all flex flex-col justify-between ${
+                className={`p-3 text-left rounded-md transition-duration-300 flex flex-col justify-between ${
                   (settings.folderNamingPattern || 'album_artist') === pattern.id
-                    ? 'border-rust'
-                    : 'scale-98 opacity-70 hover:opacity-100'
+                    ? 'bg-olive'
+                    : 'bg-charcoal hover:text-gold'
                 }`}
               >
                 <span
-                  className={`text-xs font-bold tracking-tight ${settings.folderNamingPattern === pattern.id ? 'text-rust' : ''} `}
+                  className={`text-xs font-bold tracking-tight ${settings.folderNamingPattern === pattern.id ? 'text-gold' : ''} `}
                 >
                   {pattern.label}
                 </span>
@@ -562,6 +652,126 @@ export default function SettingsPanel({ settings, onChange }: SettingsPanelProps
               <span>{MIN_CONCURRENCY} · Gentle</span>
               <span>{MAX_CONCURRENCY} · Max</span>
             </div>
+          </div>
+
+          {/* Network Speed Cap */}
+          <div className="flex flex-col gap-2" id="speed-limit-wrapper">
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex flex-col gap-1 min-w-0">
+                <span className="text-xs font-black uppercase tracking-wider text-cream">
+                  Network Speed Cap
+                </span>
+                <span className="text-[10px] md:text-sm text-rust leading-relaxed">
+                  Caps total download bandwidth across parallel workers so downloads don&apos;t
+                  saturate your connection. Also adjustable from the titlebar or tray menu.
+                </span>
+              </div>
+              <span className="shrink-0 text-xs font-mono text-gold tabular-nums">
+                {formatSpeedLimitKbps(speedLimitKbpsState)}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
+              {SPEED_LIMIT_PRESETS.map(preset => {
+                const active = (speedLimitKbpsState ?? null) === preset.value;
+                return (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    id={`btn-speed-limit-${preset.value ?? 'unlimited'}`}
+                    disabled={speedSaving}
+                    onClick={() => saveSpeedLimit(preset.value)}
+                    className={`p-2 rounded-sm text-xs font-mono transition-all cursor-pointer disabled:opacity-40 ${
+                      active ? 'bg-olive text-gold' : 'bg-charcoal text-cream/80 hover:text-gold'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex gap-2 mt-1">
+              <input
+                id="input-settings-speed-limit"
+                type="number"
+                min={MIN_SPEED_LIMIT_KBPS}
+                max={MAX_SPEED_LIMIT_KBPS}
+                step={64}
+                value={speedDraft}
+                onChange={e => {
+                  setSpeedDraft(e.target.value);
+                  setSpeedError(null);
+                }}
+                onKeyDown={e => {
+                  if (e.key === 'Enter') applyCustomSpeedLimit();
+                }}
+                placeholder="Custom cap in KB/s (leave empty for unlimited)"
+                className="no-spinner flex-1 min-w-0 p-2.5 bg-charcoal border-2 border-rust/30 rounded-md text-[10px] font-mono placeholder-cream/30 focus:outline-none focus:border-olive/40 transition-all"
+              />
+              <button
+                type="button"
+                id="btn-apply-speed-limit"
+                disabled={speedSaving}
+                onClick={applyCustomSpeedLimit}
+                className="text-sm underline underline-offset-3 cursor-pointer hover:text-olive w-30"
+              >
+                Apply
+              </button>
+            </div>
+            {speedError && <p className="text-xs text-rust">{speedError}</p>}
+          </div>
+
+          {/* System Tray Behavior */}
+          <div className="flex items-start justify-between gap-4 pt-2 border-t border-olive/30">
+            <div className="flex flex-col gap-1">
+              <span className="text-xs font-black uppercase tracking-wider text-cream">
+                Close to System Tray
+              </span>
+              <span className="text-[10px] md:text-sm text-rust leading-relaxed">
+                Clicking the close button hides Sonic Ripper to the tray instead of exiting. Use
+                Quit in the tray menu to close completely.
+              </span>
+            </div>
+            <button
+              type="button"
+              id="btn-toggle-close-to-tray"
+              onClick={() => toggleTraySetting({ closeToTray: !closeToTray })}
+              className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer border-2 border-transparent rounded-full transition-colors duration-300 ease-in-out focus:outline-none ${
+                closeToTray ? 'bg-olive' : 'bg-cream'
+              }`}
+            >
+              <span
+                className={`pointer-events-none inline-block h-4 w-4 transform bg-black rounded-full shadow ring-0 transition duration-200 ease-in-out ${
+                  closeToTray ? 'translate-x-4' : 'translate-x-0'
+                }`}
+              />
+            </button>
+          </div>
+
+          <div className="flex items-start justify-between gap-4">
+            <div className="flex flex-col gap-1">
+              <span className="text-xs font-black uppercase tracking-wider text-cream">
+                Minimize to System Tray
+              </span>
+              <span className="text-[10px] md:text-sm text-rust leading-relaxed">
+                Clicking the minimize button hides the window to the tray instead of the taskbar.
+              </span>
+            </div>
+            <button
+              type="button"
+              id="btn-toggle-minimize-to-tray"
+              onClick={() => toggleTraySetting({ minimizeToTray: !minimizeToTray })}
+              className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer border-2 border-transparent rounded-full transition-colors duration-300 ease-in-out focus:outline-none ${
+                minimizeToTray ? 'bg-olive' : 'bg-cream'
+              }`}
+            >
+              <span
+                className={`pointer-events-none inline-block h-4 w-4 transform bg-black rounded-full shadow ring-0 transition duration-200 ease-in-out ${
+                  minimizeToTray ? 'translate-x-4' : 'translate-x-0'
+                }`}
+              />
+            </button>
           </div>
         </div>
       </div>
@@ -702,7 +912,7 @@ export default function SettingsPanel({ settings, onChange }: SettingsPanelProps
                 disabled={clientSaving}
                 onClick={() => saveClients(preset.value)}
                 className={`w-full flex items-center justify-between p-3.5 rounded-md border-2 text-left transition-all duration-300 cursor-pointer disabled:opacity-40 ${
-                  active ? 'border-gold' : 'border-rust opacity-70 hover:opacity-100 scale-98'
+                  active ? 'border-gold' : 'border-rust opacity-60 hover:opacity-100'
                 }`}
               >
                 <div>

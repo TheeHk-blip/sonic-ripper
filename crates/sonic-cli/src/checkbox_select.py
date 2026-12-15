@@ -119,15 +119,32 @@ ARROW_KEYS = {
 }
 
 
+def _has_pending_input(stream, timeout=0.05):
+    try:
+        import select
+        r, _, _ = select.select([stream], [], [], timeout)
+        return bool(r)
+    except (OSError, ValueError, ImportError):
+        return False
+
+
 def read_key(stream):
     """Read one keypress, decoding arrows and control keys."""
     char = stream.read(1)
     if not char:
         return 'cancel'
     if char == '\x1b':
+        if not _has_pending_input(stream):
+            return 'cancel'
         marker = stream.read(1)
-        if marker == '[':
+        if marker in ('[', 'O'):
             code = stream.read(1)
+            if code.isdigit():
+                while _has_pending_input(stream, 0.01):
+                    nxt = stream.read(1)
+                    if not nxt or nxt.isalpha() or nxt == '~':
+                        break
+                return ''
             return ARROW_KEYS.get(code, '')
         return 'cancel'
     if char in ('\r', '\n'):
@@ -142,7 +159,8 @@ def read_key(stream):
 def fit(text, width):
     if width <= 0:
         return ''
-    return str(text)[:max(1, width - 1)].ljust(max(1, width - 1))
+    clean = str(text).replace('\r', ' ').replace('\n', ' ')
+    return clean[:max(1, width - 1)].ljust(max(1, width - 1))
 
 
 def render(state, width=None, height=None):
@@ -150,21 +168,17 @@ def render(state, width=None, height=None):
     size = shutil.get_terminal_size((100, 24))
     width = width or size.columns
     height = height or size.lines
-    header = [
-        fit(state.title, width),
-        fit(f'{state.count}/{len(state.choices)} selected', width),
-        fit('up/down move  space toggle  A all  N none  L albums  S singles',
-            width),
-        fit('Enter start download  q cancel', width),
-    ]
-    rows = max(3, height - len(header) - 1)
+    # Static header (title/controls/hint) is printed once by select_items().
+    header_rows = 3
+    # Reserve 1 row for the live selection count and up to 2 rows for scroll indicators.
+    rows = max(3, height - header_rows - 3)
     total = len(state.choices)
     if total:
         start = max(0, min(state.index - rows // 2, total - rows))
         end = min(total, start + rows)
     else:
         start = end = 0
-    lines = list(header)
+    lines = [fit(f'{state.count}/{total} selected', width)]
     for pos in range(start, end):
         choice = state.choices[pos]
         mark = '✓' if choice.selected else ' '
@@ -240,6 +254,11 @@ def select_items(choices, title='Select items', input_stream=None,
     result = None
     cancelled = False
     output_stream.write('\x1b[?25l')
+    width = shutil.get_terminal_size((100, 24)).columns
+    output_stream.write(fit(state.title, width) + '\n')
+    output_stream.write(fit('up/down move  space toggle  A all  N none  L albums  S singles', width) + '\n')
+    output_stream.write(fit('Enter start download  q cancel', width) + '\n')
+    output_stream.flush()
     try:
         while result is None:
             lines = render(state)
@@ -252,16 +271,19 @@ def select_items(choices, title='Select items', input_stream=None,
                 cancelled = True
                 break
     finally:
-        if previous:
-            output_stream.write(f'\x1b[{previous - 1}A')
-        output_stream.write('\r\x1b[J\x1b[?25h')
         termios.tcsetattr(fd, termios.TCSADRAIN, saved)
-        if cancelled:
-            output_stream.write('Selection cancelled; nothing downloaded.\n')
-        else:
-            output_stream.write(
-                f'Selected {len(result or [])}/{len(choices)} item(s).\n')
-        output_stream.flush()
+        try:
+            if previous:
+                output_stream.write(f'\x1b[{previous - 1}A')
+            output_stream.write('\r\x1b[J\x1b[?25h')
+            if cancelled:
+                output_stream.write('Selection cancelled; nothing downloaded.\n')
+            else:
+                output_stream.write(
+                    f'Selected {len(result or [])}/{len(choices)} item(s).\n')
+            output_stream.flush()
+        except BrokenPipeError:
+            pass
     if cancelled:
         raise SelectionCancelled()
     return result

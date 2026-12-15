@@ -31,8 +31,14 @@ pub struct Progress {
 }
 
 fn truncate(s: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
     if s.chars().count() <= width {
         return s.to_string();
+    }
+    if width == 1 {
+        return "…".to_string();
     }
     let mut out: String = s.chars().take(width - 1).collect();
     out.push('…');
@@ -214,7 +220,10 @@ impl Progress {
 
     /// Leave the Total row at its final state; clear anything still running.
     pub fn finish(&self) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(a) = g.analyze.take() {
+            a.finish_and_clear();
+        }
         for (_, b) in g.bars.drain() {
             b.finish_and_clear();
         }

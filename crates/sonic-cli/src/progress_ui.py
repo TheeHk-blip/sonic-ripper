@@ -38,7 +38,8 @@ def bar(pct, width):
 def fit(text, width):
     if width <= 0:
         return ''
-    return str(text)[:width].ljust(width)
+    clean = str(text).replace('\r', ' ').replace('\n', ' ')
+    return clean[:width].ljust(width)
 
 
 def clock(since):
@@ -56,6 +57,7 @@ class Lane:
         self.label = str(label or '')
         self.compact = compact
         self.max_tasks = max(1, int(max_tasks or 1))
+        self._lock = threading.RLock()
         self.items = {}
         self.albums_done = self.singles_done = 0
         self.current = ''
@@ -66,80 +68,87 @@ class Lane:
 
     # ---- queue accounting -------------------------------------------------
     def set_queue(self, album_titles, single_titles):
-        self.items = {}
-        for title in album_titles:
-            self.items[title] = ('albums', 45 * 1024 * 1024, False)
-        for title in single_titles:
-            self.items[title] = ('singles', 5 * 1024 * 1024, False)
+        with self._lock:
+            self.items = {}
+            for title in album_titles:
+                self.items[title] = ('albums', 45 * 1024 * 1024, False)
+            for title in single_titles:
+                self.items[title] = ('singles', 5 * 1024 * 1024, False)
         self.display.draw()
 
     def set_weight(self, key, weight):
-        rec = self.items.get(key)
-        if rec:
-            self.items[key] = (rec[0], max(0.0, float(weight or 0)), rec[2])
+        with self._lock:
+            rec = self.items.get(key)
+            if rec:
+                self.items[key] = (rec[0], max(0.0, float(weight or 0)), rec[2])
         self.display.draw()
 
     def set_current(self, text):
-        self.current = str(text)
+        with self._lock:
+            self.current = str(text)
         self.display.draw()
 
     def complete(self, key, kind):
-        rec = self.items.get(key)
-        if rec and not rec[2]:
-            self.items[key] = (rec[0], rec[1], True)
-            self.done_weight += rec[1]
-        if kind == 'albums':
-            self.albums_done += 1
-        else:
-            self.singles_done += 1
+        with self._lock:
+            rec = self.items.get(key)
+            if rec and not rec[2]:
+                self.items[key] = (rec[0], rec[1], True)
+                self.done_weight += rec[1]
+            if kind == 'albums':
+                self.albums_done += 1
+            else:
+                self.singles_done += 1
         self.display.draw()
 
     # ---- in-flight downloads ----------------------------------------------
     def task_begin(self, total_bytes=0, file_totals=None, key=None, label=''):
         key = key or uuid.uuid4().hex
-        self._seq += 1
-        self.tasks[key] = {
-            'seq': self._seq,
-            'bytes': 0,
-            'total': max(0, int(total_bytes or 0)),
-            'file_totals': [int(x) for x in (file_totals or [])],
-            'file_sizes': [],
-            'file_index': 0,
-            'label': str(label or ''),
-            'speed': 0.0,
-            'last_bytes': 0,
-            'last_sample': time.monotonic(),
-        }
+        with self._lock:
+            self._seq += 1
+            self.tasks[key] = {
+                'seq': self._seq,
+                'bytes': 0,
+                'total': max(0, int(total_bytes or 0)),
+                'file_totals': [int(x) for x in (file_totals or [])],
+                'file_sizes': [],
+                'file_index': 0,
+                'label': str(label or ''),
+                'speed': 0.0,
+                'last_bytes': 0,
+                'last_sample': time.monotonic(),
+            }
         self.display.draw()
         return key
 
     def task_progress(self, value, files=None, key=None):
-        task = self.tasks.get(key)
-        if task is None:
-            if len(self.tasks) == 1:
-                task = next(iter(self.tasks.values()))
+        with self._lock:
+            task = self.tasks.get(key)
+            if task is None:
+                if len(self.tasks) == 1:
+                    task = next(iter(self.tasks.values()))
+                else:
+                    return
+            now = time.monotonic()
+            value = max(0, int(value or 0))
+            dt = now - task['last_sample']
+            if dt >= 0.2:
+                task['speed'] = max(0.0, (value - task['last_bytes']) / dt)
+                task['last_bytes'], task['last_sample'] = value, now
+            task['bytes'] = value
+            task['file_sizes'] = [int(x) for x in (files or [])]
+            if task['file_sizes']:
+                task['file_index'] = max(
+                    range(len(task['file_sizes'])), key=task['file_sizes'].__getitem__)
             else:
-                return
-        now = time.monotonic()
-        value = max(0, int(value or 0))
-        dt = now - task['last_sample']
-        if dt >= 0.2:
-            task['speed'] = max(0.0, (value - task['last_bytes']) / dt)
-            task['last_bytes'], task['last_sample'] = value, now
-        task['bytes'] = value
-        task['file_sizes'] = [int(x) for x in (files or [])]
-        if task['file_sizes']:
-            task['file_index'] = max(
-                range(len(task['file_sizes'])), key=task['file_sizes'].__getitem__)
-        else:
-            task['file_index'] = 0
+                task['file_index'] = 0
         self.display.draw()
 
     def task_end(self, key=None):
-        if key is None:
-            self.tasks.clear()
-        else:
-            self.tasks.pop(key, None)
+        with self._lock:
+            if key is None:
+                self.tasks.clear()
+            else:
+                self.tasks.pop(key, None)
         self.display.draw()
 
     def message(self, text):
@@ -147,15 +156,16 @@ class Lane:
 
     # ---- accounting / rendering -------------------------------------------
     def totals(self):
-        done = sum(1 for rec in self.items.values() if rec[2])
-        total = len(self.items) or (self.albums_done + self.singles_done)
-        weight = sum(rec[1] for rec in self.items.values())
-        used = self.done_weight
-        for task in self.tasks.values():
-            used += (min(task['bytes'], task['total'])
-                     if task['total'] else task['bytes'])
-        speed = sum(t['speed'] for t in self.tasks.values())
-        return done, total, used, weight, speed
+        with self._lock:
+            done = sum(1 for rec in self.items.values() if rec[2])
+            total = len(self.items) or (self.albums_done + self.singles_done)
+            weight = sum(rec[1] for rec in self.items.values())
+            used = self.done_weight
+            for task in self.tasks.values():
+                used += (min(task['bytes'], task['total'])
+                         if task['total'] else task['bytes'])
+            speed = sum(t['speed'] for t in self.tasks.values())
+            return done, total, used, weight, speed
 
     def _task_line(self, number, task, width):
         prefix = (f'[{self.label}] ' if self.display.show_labels else '')
@@ -175,7 +185,8 @@ class Lane:
 
     def task_rows(self, max_rows):
         width = shutil.get_terminal_size((100, 24)).columns
-        tasks = sorted(self.tasks.values(), key=lambda t: t['seq'])
+        with self._lock:
+            tasks = sorted(self.tasks.values(), key=lambda t: t['seq'])
         rows = []
         if len(tasks) > max_rows:
             hidden = len(tasks) - max_rows + 1
@@ -187,17 +198,20 @@ class Lane:
 
     def summary_line(self):
         width = shutil.get_terminal_size((100, 24)).columns
-        done, total, used, weight, speed = self.totals()
-        pct = (used / weight) if weight else 0.0
-        albums_total = (self.albums_done +
-                        sum(1 for r in self.items.values()
-                            if r[0] == 'albums' and not r[2]))
-        singles_total = (self.singles_done +
-                         sum(1 for r in self.items.values()
-                             if r[0] == 'singles' and not r[2]))
+        with self._lock:
+            done, total, used, weight, speed = self.totals()
+            pct = (used / weight) if weight else 0.0
+            albums_total = (self.albums_done +
+                            sum(1 for r in self.items.values()
+                                if r[0] == 'albums' and not r[2]))
+            singles_total = (self.singles_done +
+                             sum(1 for r in self.items.values()
+                                 if r[0] == 'singles' and not r[2]))
+            albums_done = self.albums_done
+            singles_done = self.singles_done
         line = (f'[{self.label}] {done}/{total} '
-                f'A {self.albums_done}/{albums_total} '
-                f'S {self.singles_done}/{singles_total} '
+                f'A {albums_done}/{albums_total} '
+                f'S {singles_done}/{singles_total} '
                 f'[{bar(pct, 8)}] {pct:3.0%}')
         return fit(line, width)
 

@@ -40,7 +40,10 @@ def set_tags(data: bytes, updates: dict) -> bytes:
     if not found:
         raise RuntimeError('no OpusTags')
     pkt, owners = found
-    tag_pages = list(dict.fromkeys(idxs[i] for i in owners))
+    stream_pages = list(dict.fromkeys(owners))
+    tag_pages = [idxs[i] for i in stream_pages]
+    if not pages or not tag_pages:
+        raise RuntimeError('invalid Opus page layout')
 
     pos = 8
     vlen = int.from_bytes(pkt[pos:pos+4], 'little'); pos += 4
@@ -57,8 +60,8 @@ def set_tags(data: bytes, updates: dict) -> bytes:
     # audio segments, replacing it here would drop that audio; let the caller
     # use ffmpeg for files with this layout.
     per_page = Counter(owners)
-    for j, page_idx in enumerate(tag_pages):
-        segs = per_page.get(j, 0)
+    for stream_i, page_idx in zip(stream_pages, tag_pages):
+        segs = per_page.get(stream_i, 0)
         if segs < len(pages[page_idx]['table']):
             raise RuntimeError(f'OpusTags shares page {page_idx} with other packets')
 

@@ -10,6 +10,7 @@ use crate::error::{AppError, AppResult};
 use crate::host::{emit, HostRef, ProcessEvent};
 use crate::logger;
 use crate::models::Track;
+use crate::network;
 use crate::settings;
 use crate::youtube;
 
@@ -381,6 +382,7 @@ pub struct DownloadOptions {
     pub ytdlp_clients: Option<String>,
     pub naming_pattern: String,
     pub embed_id3_tags: bool,
+    pub worker_share: usize,
     /// Tags applied to every downloaded track.
     pub extra_tags: Vec<(String, String)>,
     /// Tags applied only to the track with the matching video/source id.
@@ -608,6 +610,18 @@ fn append_ffmpeg_location_arg(app: &HostRef, args: &mut Vec<String>) {
     }
 }
 
+fn append_capped_stderr(buf: &mut String, line: &str) {
+    buf.push_str(line);
+    buf.push('\n');
+    if buf.len() > MAX_STDERR_BYTES {
+        let mut cut = buf.len() - MAX_STDERR_BYTES;
+        while cut < buf.len() && !buf.is_char_boundary(cut) {
+            cut += 1;
+        }
+        buf.drain(..cut);
+    }
+}
+
 async fn run_yt_dlp_streaming(
     app: &HostRef,
     track_id: &str,
@@ -624,17 +638,25 @@ async fn run_yt_dlp_streaming(
         .spawn_stream("sonic-yt-dlp", args)
         .map_err(|e| AppError::YtDlpFailed(format!("failed to spawn yt-dlp sidecar: {e}")))?;
     let mut rx = process.events;
-    registry.set_child(track_id, process.child);
+    let child = process.child.clone();
+    let child_id = registry.set_child(track_id, process.child);
+    if token.is_cancelled() {
+        let _ = child.kill();
+        registry.clear_child(track_id, child_id);
+        return Err(AppError::Cancelled);
+    }
 
     let mut stderr = String::new();
     let mut exit_code: Option<i32> = None;
     let mut legs_started: usize = 0;
     let mut emitted_transcoding = false;
+    let transfer_guard = network::register_ytdlp_transfer(track_id);
 
     loop {
         let event = tokio::select! {
             _ = token.cancelled() => {
-                registry.clear_child(track_id);
+                let _ = child.kill();
+                registry.clear_child(track_id, child_id);
                 return Err(AppError::Cancelled);
             }
             event = rx.recv() => match event {
@@ -649,6 +671,7 @@ async fn run_yt_dlp_streaming(
 
                 if trimmed.starts_with("[download] Destination:") {
                     legs_started += 1;
+                    network::clear_ytdlp_speed(transfer_guard.key());
                     if legs_started > 1 && !emitted_transcoding {
                         emitted_transcoding = true;
                         emit(
@@ -663,6 +686,10 @@ async fn run_yt_dlp_streaming(
                         );
                     }
                     continue;
+                }
+
+                if let Some(bps) = network::parse_yt_dlp_speed_bps(&line) {
+                    network::report_ytdlp_speed(transfer_guard.key(), bps);
                 }
 
                 if legs_started <= 1 {
@@ -688,13 +715,11 @@ async fn run_yt_dlp_streaming(
                     logger::proc("yt-dlp:err", trimmed);
                 }
 
-                if stderr.len() < MAX_STDERR_BYTES {
-                    stderr.push_str(&line);
-                    stderr.push('\n');
-                }
+                append_capped_stderr(&mut stderr, &line);
             }
             ProcessEvent::Error(e) => {
-                registry.clear_child(track_id);
+                let _ = child.kill();
+                registry.clear_child(track_id, child_id);
                 logger::error(format!("yt-dlp process error: {e}"));
                 return Err(AppError::YtDlpFailed(format!("yt-dlp process error: {e}")));
             }
@@ -704,7 +729,7 @@ async fn run_yt_dlp_streaming(
         }
     }
 
-    registry.clear_child(track_id);
+    registry.clear_child(track_id, child_id);
     Ok((stderr, exit_code))
 }
 
@@ -726,6 +751,20 @@ impl CookieAuth<'_> {
     }
 }
 
+fn append_yt_dlp_rate_args(args: &mut Vec<String>, worker_share: usize) {
+    if let Some(limit_kbps) = network::speed_limit_kbps() {
+        let share = worker_share.max(network::active_ytdlp_count()).max(1);
+        args.push("-N".into());
+        args.push("1".into());
+        args.push("--limit-rate".into());
+        args.push(network::format_yt_dlp_limit_rate(limit_kbps, share));
+    } else {
+        args.push("-N".into());
+        args.push("8".into());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn download_audio(
     app: &HostRef,
     track_id: &str,
@@ -734,6 +773,7 @@ async fn download_audio(
     client_spec: Option<&str>,
     target: Option<NativeCodec>,
     cookies: CookieAuth<'_>,
+    worker_share: usize,
     registry: &DownloadRegistry,
     token: &CancellationToken,
 ) -> AppResult<PathBuf> {
@@ -753,6 +793,7 @@ async fn download_audio(
             client.as_deref(),
             target,
             cookies,
+            worker_share,
             registry,
             token,
         )
@@ -775,6 +816,7 @@ async fn download_audio(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_audio_once(
     app: &HostRef,
     track_id: &str,
@@ -783,6 +825,7 @@ async fn download_audio_once(
     client: Option<&str>,
     target: Option<NativeCodec>,
     cookies: CookieAuth<'_>,
+    worker_share: usize,
     registry: &DownloadRegistry,
     token: &CancellationToken,
 ) -> AppResult<PathBuf> {
@@ -794,8 +837,6 @@ async fn download_audio_once(
         format_selector.into(),
         "-S".into(),
         format_sort.into(),
-        "-N".into(),
-        "8".into(),
         "--newline".into(),
         "--no-playlist".into(),
         "--no-mtime".into(),
@@ -803,6 +844,7 @@ async fn download_audio_once(
         out_template.to_string_lossy().into_owned(),
     ];
 
+    append_yt_dlp_rate_args(&mut args, worker_share);
     append_player_client_arg(&mut args, client);
     append_js_runtime_arg(app, &mut args);
     cookies.append_to(&mut args);
@@ -838,6 +880,7 @@ async fn download_audio_once(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_video(
     app: &HostRef,
     track_id: &str,
@@ -847,6 +890,7 @@ async fn download_video(
     quality: Option<&str>,
     client_spec: Option<&str>,
     cookies: CookieAuth<'_>,
+    worker_share: usize,
     registry: &DownloadRegistry,
     token: &CancellationToken,
 ) -> AppResult<PathBuf> {
@@ -869,6 +913,7 @@ async fn download_video(
             quality,
             client.as_deref(),
             cookies,
+            worker_share,
             registry,
             token,
         )
@@ -891,6 +936,7 @@ async fn download_video(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_video_once(
     app: &HostRef,
     track_id: &str,
@@ -900,6 +946,7 @@ async fn download_video_once(
     quality: Option<&str>,
     client: Option<&str>,
     cookies: CookieAuth<'_>,
+    worker_share: usize,
     registry: &DownloadRegistry,
     token: &CancellationToken,
 ) -> AppResult<PathBuf> {
@@ -913,8 +960,6 @@ async fn download_video_once(
         format_selector,
         "--merge-output-format".into(),
         container.to_string(),
-        "-N".into(),
-        "8".into(),
         "--newline".into(),
         "--no-playlist".into(),
         "--no-mtime".into(),
@@ -922,6 +967,7 @@ async fn download_video_once(
         out_template.to_string_lossy().into_owned(),
     ];
 
+    append_yt_dlp_rate_args(&mut args, worker_share);
     append_player_client_arg(&mut args, client);
     append_js_runtime_arg(app, &mut args);
     append_ffmpeg_location_arg(app, &mut args);
@@ -1010,6 +1056,7 @@ async fn download_cover(cover_url: &str, work_dir: &Path) -> Option<PathBuf> {
         if bytes.len() + chunk.len() > MAX_COVER_BYTES {
             return None;
         }
+        network::record_and_throttle_http(chunk.len()).await;
         bytes.extend_from_slice(&chunk);
     }
 
@@ -1210,11 +1257,12 @@ async fn shared_cover(
         return None;
     }
     let cell = cache.cell(url);
+    let init_cancelled = std::sync::atomic::AtomicBool::new(false);
     let prepared = cell
         .get_or_init(|| async {
             let dir = tempfile::tempdir().ok()?;
             let raw = download_cover(url, dir.path()).await?;
-            let path = prepare_cover(
+            let path = match prepare_cover(
                 app,
                 track_id,
                 raw,
@@ -1224,7 +1272,15 @@ async fn shared_cover(
                 token,
             )
             .await
-            .ok()??;
+            {
+                Ok(Some(p)) => p,
+                Ok(None) => return None,
+                Err(AppError::Cancelled) => {
+                    init_cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return None;
+                }
+                Err(_) => return None,
+            };
             let bytes = fs::read(&path).await.ok()?;
             let ext = path
                 .extension()
@@ -1238,8 +1294,10 @@ async fn shared_cover(
         })
         .await
         .clone();
-    if prepared.is_none() && token.is_cancelled() {
-        // A cancelled first track must not poison the URL for later tracks.
+    if prepared.is_none()
+        && (token.is_cancelled() || init_cancelled.load(std::sync::atomic::Ordering::Relaxed))
+    {
+        // A cancelled initializer must not poison the URL for later tracks.
         cache.forget(url);
     }
     prepared
@@ -1320,13 +1378,20 @@ fn normalize_tag_key(key: &str) -> String {
     key.to_ascii_lowercase()
 }
 
-async fn write_ffmetadata_file(
-    work_dir: &Path,
-    track: &Track,
-    opts: &DownloadOptions,
-    picture_b64: Option<&str>,
-) -> AppResult<PathBuf> {
-    let mut content = String::from(";FFMETADATA1\n");
+fn upsert_tag(entries: &mut Vec<(String, String)>, key: String, value: String) {
+    let identity = tag_key_identity(&key);
+    if let Some(pos) = entries.iter().position(|(k, _)| tag_key_identity(k) == identity) {
+        entries[pos] = (key, value);
+    } else {
+        entries.push((key, value));
+    }
+}
+
+/// Effective metadata tags for `track`, letting `--tag` and `--track-tag`
+/// overrides replace base fields (such as `artist`) instead of emitting
+/// duplicate tag entries.
+fn effective_track_tags(track: &Track, opts: &DownloadOptions) -> Vec<(String, String)> {
+    let mut entries: Vec<(String, String)> = Vec::new();
     if opts.embed_id3_tags {
         for (key, value) in [
             ("title", track.title.as_str()),
@@ -1335,12 +1400,11 @@ async fn write_ffmetadata_file(
             ("date", track.year.as_str()),
         ] {
             if !value.is_empty() {
-                content.push_str(&format!("{key}={}\n", escape_ffmetadata_value(value)));
+                upsert_tag(&mut entries, key.to_string(), value.to_string());
             }
         }
-
         if let Some(tag) = track_tag_value(track) {
-            content.push_str(&format!("track={tag}\n"));
+            upsert_tag(&mut entries, "track".to_string(), tag);
         }
     }
 
@@ -1353,10 +1417,23 @@ async fn write_ffmetadata_file(
         .iter()
         .chain(track_extras.into_iter().flatten())
     {
+        upsert_tag(&mut entries, normalize_tag_key(key), value.clone());
+    }
+    entries
+}
+
+async fn write_ffmetadata_file(
+    work_dir: &Path,
+    track: &Track,
+    opts: &DownloadOptions,
+    picture_b64: Option<&str>,
+) -> AppResult<PathBuf> {
+    let mut content = String::from(";FFMETADATA1\n");
+    for (key, value) in effective_track_tags(track, opts) {
         content.push_str(&format!(
             "{}={}\n",
-            escape_ffmetadata_value(&normalize_tag_key(key)),
-            escape_ffmetadata_value(value)
+            escape_ffmetadata_value(&normalize_tag_key(&key)),
+            escape_ffmetadata_value(&value)
         ));
     }
 
@@ -1382,6 +1459,7 @@ async fn build_ffmpeg_args(
 ) -> AppResult<Vec<String>> {
     let (codec, ext) = codec_and_extension(&opts.format);
     let mut args: Vec<String> = vec![
+        "-nostdin".into(),
         "-y".into(),
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -1413,11 +1491,13 @@ async fn build_ffmpeg_args(
 
     let mut metadata_file_index: Option<usize> = None;
     if use_metadata_file_art {
-        let picture_b64 = cover_in.and_then(|path| {
-            std::fs::read(path)
+        let picture_b64 = match cover_in {
+            Some(path) => fs::read(path)
+                .await
                 .ok()
-                .map(|bytes| build_opus_picture_metadata(&bytes, mime_type_for_cover(path)))
-        });
+                .map(|bytes| build_opus_picture_metadata(&bytes, mime_type_for_cover(path))),
+            None => None,
+        };
         let meta_path =
             write_ffmetadata_file(work_dir, track, opts, picture_b64.as_deref()).await?;
         args.push("-i".into());
@@ -1441,16 +1521,16 @@ async fn build_ffmpeg_args(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !copy_audio)
     {
-        let supported = ext != "opus"
-            || parse_sample_rate_hz(sr)
-                .is_some_and(|hz| matches!(hz, 8000 | 12000 | 16000 | 24000 | 48000));
-        if supported {
-            args.push("-ar".into());
-            args.push(sr.to_string());
-        } else {
-            logger::warn(format!(
-                "Ignoring sample rate \"{sr}\": Opus supports only 8/12/16/24/48 kHz"
-            ));
+        if let Some(hz) = parse_sample_rate_hz(sr) {
+            let supported = ext != "opus" || matches!(hz, 8000 | 12000 | 16000 | 24000 | 48000);
+            if supported {
+                args.push("-ar".into());
+                args.push(hz.to_string());
+            } else {
+                logger::warn(format!(
+                    "Ignoring sample rate \"{sr}\": Opus supports only 8/12/16/24/48 kHz"
+                ));
+            }
         }
     }
 
@@ -1458,32 +1538,11 @@ async fn build_ffmpeg_args(
         args.push("-map_metadata".into());
         args.push(idx.to_string());
     } else if opts.embed_id3_tags {
-        args.push("-id3v2_version".into());
-        args.push("3".into());
-        for (key, value) in [
-            ("title", track.title.as_str()),
-            ("artist", track.artist.as_str()),
-            ("album", track.album.as_str()),
-            ("date", track.year.as_str()),
-        ] {
-            if !value.is_empty() {
-                args.push("-metadata".into());
-                args.push(format!("{key}={value}"));
-            }
+        if ext != "opus" {
+            args.push("-id3v2_version".into());
+            args.push("3".into());
         }
-        if let Some(tag) = track_tag_value(track) {
-            args.push("-metadata".into());
-            args.push(format!("track={tag}"));
-        }
-        let track_extras = opts
-            .track_tags
-            .get(&track.id)
-            .or_else(|| opts.track_tags.get(&track.title));
-        for (key, value) in opts
-            .extra_tags
-            .iter()
-            .chain(track_extras.into_iter().flatten())
-        {
+        for (key, value) in effective_track_tags(track, opts) {
             args.push("-metadata".into());
             args.push(format!("{key}={value}"));
         }
@@ -1500,6 +1559,7 @@ fn build_ffmpeg_video_args(
     opts: &DownloadOptions,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
+        "-nostdin".into(),
         "-y".into(),
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -1511,20 +1571,9 @@ fn build_ffmpeg_video_args(
     args.push("copy".into());
 
     if opts.embed_id3_tags {
-        for (key, value) in [
-            ("title", track.title.as_str()),
-            ("artist", track.artist.as_str()),
-            ("album", track.album.as_str()),
-            ("date", track.year.as_str()),
-        ] {
-            if !value.is_empty() {
-                args.push("-metadata".into());
-                args.push(format!("{key}={value}"));
-            }
-        }
-        if let Some(tag) = track_tag_value(track) {
+        for (key, value) in effective_track_tags(track, opts) {
             args.push("-metadata".into());
-            args.push(format!("track={tag}"));
+            args.push(format!("{key}={value}"));
         }
     }
 
@@ -1547,7 +1596,13 @@ async fn run_ffmpeg(
         .spawn_stream("sonic-ffmpeg", args.to_vec())
         .map_err(|e| AppError::FfmpegFailed(format!("Failed to spawn ffmpeg sidecar: {e}")))?;
     let mut rx = process.events;
-    registry.set_child(track_id, process.child);
+    let child = process.child.clone();
+    let child_id = registry.set_child(track_id, process.child);
+    if token.is_cancelled() {
+        let _ = child.kill();
+        registry.clear_child(track_id, child_id);
+        return Err(AppError::Cancelled);
+    }
 
     let mut stderr = String::new();
     let mut exit_code: Option<i32> = None;
@@ -1555,7 +1610,8 @@ async fn run_ffmpeg(
     loop {
         let event = tokio::select! {
             _ = token.cancelled() => {
-                registry.clear_child(track_id);
+                let _ = child.kill();
+                registry.clear_child(track_id, child_id);
                 return Err(AppError::Cancelled);
             }
             event = rx.recv() => match event {
@@ -1570,13 +1626,14 @@ async fn run_ffmpeg(
                 if !trimmed.is_empty() {
                     logger::proc("ffmpeg", trimmed);
                 }
-                stderr.push_str(&line);
+                append_capped_stderr(&mut stderr, &line);
             }
             ProcessEvent::Terminated(code) => {
                 exit_code = code;
             }
             ProcessEvent::Error(e) => {
-                registry.clear_child(track_id);
+                let _ = child.kill();
+                registry.clear_child(track_id, child_id);
                 logger::error(format!("ffmpeg process error: {e}"));
                 return Err(AppError::FfmpegFailed(format!("ffmpeg process error: {e}")));
             }
@@ -1584,7 +1641,7 @@ async fn run_ffmpeg(
         }
     }
 
-    registry.clear_child(track_id);
+    registry.clear_child(track_id, child_id);
     if exit_code != Some(0) {
         logger::error(format!(
             "ffmpeg exited with {exit_code:?} for track {track_id}"
@@ -1614,6 +1671,7 @@ async fn write_cookies_file(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_pipeline(
     app: &HostRef,
     track: &Track,
@@ -1674,6 +1732,7 @@ async fn run_pipeline(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_audio_pipeline(
     app: &HostRef,
     track: &Track,
@@ -1773,6 +1832,7 @@ async fn run_audio_pipeline(
             cookies_path: cookies_file_path,
             cookies_from_browser: opts.cookies_from_browser.as_deref(),
         },
+        opts.worker_share,
         registry,
         token,
     )
@@ -1836,6 +1896,7 @@ async fn run_audio_pipeline(
     Ok(out_path)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_video_pipeline(
     app: &HostRef,
     track: &Track,
@@ -1861,6 +1922,7 @@ async fn run_video_pipeline(
             cookies_path: cookies_file_path,
             cookies_from_browser: opts.cookies_from_browser.as_deref(),
         },
+        opts.worker_share,
         registry,
         token,
     )
@@ -1902,6 +1964,175 @@ fn tag_key_identity(key: &str) -> String {
         .collect()
 }
 
+fn merge_probed_tags(probe_json: &serde_json::Value) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    let mut push_obj = |obj: Option<&serde_json::Map<String, serde_json::Value>>| {
+        if let Some(map) = obj {
+            for (key, value) in map {
+                if let Some(value) = value.as_str() {
+                    upsert_tag(&mut entries, key.clone(), value.to_string());
+                }
+            }
+        }
+    };
+    // Read container/format tags first (MP3/M4A/FLAC/WAV), then let stream
+    // tags (Opus/Ogg) take precedence when both exist.
+    push_obj(
+        probe_json
+            .get("format")
+            .and_then(|f| f.get("tags"))
+            .and_then(|t| t.as_object()),
+    );
+    push_obj(
+        probe_json
+            .get("streams")
+            .and_then(|s| s.get(0))
+            .and_then(|s| s.get("tags"))
+            .and_then(|t| t.as_object()),
+    );
+    entries
+}
+
+fn is_line_continued(s: &str) -> bool {
+    s.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+}
+
+fn parse_ffmetadata_tags(raw: &str) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    let mut current_key: Option<String> = None;
+    let mut current_val = String::new();
+    let mut in_section = false;
+
+    for raw_line in raw.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some(key) = current_key.take() {
+            let continued = is_line_continued(line);
+            let piece = if continued {
+                &line[..line.len() - 1]
+            } else {
+                line
+            };
+            current_val.push('\n');
+            current_val.push_str(&unescape_ffmetadata(piece));
+            if continued {
+                current_key = Some(key);
+            } else {
+                upsert_tag(&mut entries, key, std::mem::take(&mut current_val));
+            }
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_section = true;
+            continue;
+        }
+        if in_section {
+            continue;
+        }
+        if let Some(eq_idx) = find_unescaped_equals(line) {
+            let key = unescape_ffmetadata(&line[..eq_idx]);
+            let rest = &line[eq_idx + 1..];
+            let continued = is_line_continued(rest);
+            let piece = if continued {
+                &rest[..rest.len() - 1]
+            } else {
+                rest
+            };
+            let val = unescape_ffmetadata(piece);
+            if key.eq_ignore_ascii_case("METADATA_BLOCK_PICTURE") || key.trim().is_empty() {
+                continue;
+            }
+            if continued {
+                current_key = Some(key);
+                current_val = val;
+            } else {
+                upsert_tag(&mut entries, key, val);
+            }
+        }
+    }
+    if let Some(key) = current_key {
+        upsert_tag(&mut entries, key, current_val);
+    }
+    entries
+}
+
+fn find_unescaped_equals(s: &str) -> Option<usize> {
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+        } else if ch == '=' {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn unescape_ffmetadata(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Probe metadata tags from an audio file using `ffprobe` if installed, or
+/// falling back to the bundled `sonic-ffmpeg` sidecar (`-f ffmetadata -`).
+pub async fn probe_audio_tags(app: &HostRef, path: &Path) -> AppResult<Vec<(String, String)>> {
+    let path_str = path.to_string_lossy().to_string();
+    if let Ok(probe) = tokio::process::Command::new("ffprobe")
+        .stdin(std::process::Stdio::null())
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream_tags:format_tags",
+            "-of",
+            "json",
+            &path_str,
+        ])
+        .output()
+        .await
+    {
+        if probe.status.success() {
+            if let Ok(probe_json) = serde_json::from_slice::<serde_json::Value>(&probe.stdout) {
+                return Ok(merge_probed_tags(&probe_json));
+            }
+        }
+    }
+
+    let ffmpeg = app
+        .resolve_binary("sonic-ffmpeg")
+        .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    let meta_out = tokio::process::Command::new(&ffmpeg)
+        .stdin(std::process::Stdio::null())
+        .args(["-nostdin", "-v", "error", "-i", &path_str, "-f", "ffmetadata", "-"])
+        .output()
+        .await?;
+    if !meta_out.status.success() {
+        return Err(AppError::FfmpegFailed(
+            String::from_utf8_lossy(&meta_out.stderr).trim().to_string(),
+        ));
+    }
+    Ok(parse_ffmetadata_tags(&String::from_utf8_lossy(&meta_out.stdout)))
+}
+
 /// Rewrite tags on an existing file using the same ffmetadata path as the
 /// download pipeline, so Opus cover art survives the remux.
 pub async fn retag_file(app: HostRef, path: PathBuf, tags: Vec<(String, String)>) -> AppResult<()> {
@@ -1911,7 +2142,6 @@ pub async fn retag_file(app: HostRef, path: PathBuf, tags: Vec<(String, String)>
     let ffmpeg = app
         .resolve_binary("sonic-ffmpeg")
         .unwrap_or_else(|| PathBuf::from("ffmpeg"));
-    let ffprobe = PathBuf::from("ffprobe");
     let path_str = path.to_string_lossy().to_string();
     let ext = path
         .extension()
@@ -1920,50 +2150,22 @@ pub async fn retag_file(app: HostRef, path: PathBuf, tags: Vec<(String, String)>
         .unwrap_or_default();
     let original_perms = fs::metadata(&path).await.ok().map(|m| m.permissions());
 
-    let probe = tokio::process::Command::new(&ffprobe)
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "a:0",
-            "-show_entries",
-            "stream_tags",
-            "-of",
-            "json",
-            &path_str,
-        ])
-        .output()
-        .await?;
-    if !probe.status.success() {
-        return Err(AppError::FfmpegFailed(
-            String::from_utf8_lossy(&probe.stderr).trim().to_string(),
-        ));
-    }
-    let probe_json: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
-    let existing = probe_json
-        .get("streams")
-        .and_then(|s| s.get(0))
-        .and_then(|s| s.get("tags"))
-        .and_then(|t| t.as_object());
+    let existing = probe_audio_tags(&app, &path).await?;
 
     let overrides: std::collections::HashSet<String> = tags
         .iter()
         .map(|(key, _)| tag_key_identity(key))
         .collect();
     let mut meta = String::from(";FFMETADATA1\n");
-    if let Some(tags_obj) = existing {
-        for (key, value) in tags_obj {
-            if overrides.contains(&tag_key_identity(key)) {
-                continue;
-            }
-            if let Some(value) = value.as_str() {
-                meta.push_str(&format!(
-                    "{}={}\n",
-                    escape_ffmetadata_value(&normalize_tag_key(key)),
-                    escape_ffmetadata_value(value)
-                ));
-            }
+    for (key, value) in &existing {
+        if overrides.contains(&tag_key_identity(key)) {
+            continue;
         }
+        meta.push_str(&format!(
+            "{}={}\n",
+            escape_ffmetadata_value(&normalize_tag_key(key)),
+            escape_ffmetadata_value(value)
+        ));
     }
     for (key, value) in &tags {
         meta.push_str(&format!(
@@ -1979,7 +2181,9 @@ pub async fn retag_file(app: HostRef, path: PathBuf, tags: Vec<(String, String)>
         // not expose as a tag. Pull the attached picture back out and re-add
         // it to the ffmetadata file so the remux keeps the artwork.
         let cover = tokio::process::Command::new(&ffmpeg)
+            .stdin(std::process::Stdio::null())
             .args([
+                "-nostdin",
                 "-v",
                 "error",
                 "-i",
@@ -2018,16 +2222,23 @@ pub async fn retag_file(app: HostRef, path: PathBuf, tags: Vec<(String, String)>
     let meta_path = work.path().join("tags.ffmetadata");
     fs::write(&meta_path, meta).await?;
 
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let out = tempfile::Builder::new()
-        .prefix(".sonic-retag-")
-        .suffix(&ext)
-        .tempfile_in(parent)
-        .map_err(AppError::from)?;
-    let out_path = out.path().to_string_lossy().to_string();
+    let parent = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+    let ext_owned = ext.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        tempfile::Builder::new()
+            .prefix(".sonic-retag-")
+            .suffix(&ext_owned)
+            .tempfile_in(&parent)
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("Tempfile task join error: {e}")))?
+    .map_err(AppError::from)?
+    .into_temp_path();
+    let out_path = out.to_string_lossy().to_string();
     let meta_str = meta_path.to_string_lossy().to_string();
 
     let mut args: Vec<String> = vec![
+        "-nostdin".into(),
         "-v".into(),
         "error".into(),
         "-y".into(),
@@ -2050,6 +2261,7 @@ pub async fn retag_file(app: HostRef, path: PathBuf, tags: Vec<(String, String)>
     args.extend(["-c".into(), "copy".into(), out_path]);
 
     let result = tokio::process::Command::new(&ffmpeg)
+        .stdin(std::process::Stdio::null())
         .args(&args)
         .output()
         .await?;
@@ -2058,7 +2270,10 @@ pub async fn retag_file(app: HostRef, path: PathBuf, tags: Vec<(String, String)>
             String::from_utf8_lossy(&result.stderr).trim().to_string(),
         ));
     }
-    out.persist(&path)
+    let target_path = path.clone();
+    tokio::task::spawn_blocking(move || out.persist(&target_path))
+        .await
+        .map_err(|e| AppError::Other(format!("Persist task join error: {e}")))?
         .map_err(|e| AppError::Io(e.to_string()))?;
     if let Some(perms) = original_perms {
         let _ = fs::set_permissions(&path, perms).await;
@@ -2075,7 +2290,10 @@ pub async fn download_track(
         "Download track: {} - {}",
         track.artist, track.title
     ));
-    let base_folder = settings::require_download_folder(&app).await?;
+    let base_folder = match &opts.output_dir_override {
+        Some(dir) => dir.clone(),
+        None => settings::require_download_folder(&app).await?,
+    };
     let dest_folder = match opts
         .album_folder
         .as_deref()
@@ -2165,6 +2383,10 @@ pub struct DownloadTrackArgs {
     pub extra_tags: Vec<(String, String)>,
     #[serde(default)]
     pub track_tags: HashMap<String, Vec<(String, String)>>,
+    #[serde(default)]
+    pub output_dir_override: Option<PathBuf>,
+    #[serde(default)]
+    pub worker_share: Option<usize>,
 }
 
 impl DownloadTrackArgs {
@@ -2179,6 +2401,7 @@ impl DownloadTrackArgs {
             cookies_from_browser: None,
             naming_pattern: self.naming_pattern,
             embed_id3_tags: self.embed_id3_tags,
+            worker_share: self.worker_share.unwrap_or(1).max(1),
             extra_tags: self.extra_tags,
             track_tags: self.track_tags,
         }
@@ -2302,6 +2525,18 @@ pub async fn download_batch(
     let save_in_folder = args.save_in_folder.unwrap_or(false);
     let saved = settings::load_settings(&app).await?;
 
+    let concurrency = settings::resolve_batch_concurrency(&app, args.concurrency)
+        .await
+        .max(1);
+    let downloadable_count = tracks
+        .iter()
+        .filter(|t| t.preview_url.is_some())
+        .count()
+        .max(1);
+    let worker_share = concurrency.min(downloadable_count).max(1);
+    logger::info(format!("Batch concurrency: {concurrency}"));
+    let semaphore = Arc::new(Semaphore::new(concurrency));
+
     let options = Arc::new(DownloadOptions {
         format: args.format.clone(),
         bitrate: args.bitrate.clone(),
@@ -2312,6 +2547,7 @@ pub async fn download_batch(
         ytdlp_clients: settings::resolve_ytdlp_clients(&app, args.ytdlp_clients.as_deref()).await,
         naming_pattern: args.naming_pattern.clone(),
         embed_id3_tags: args.embed_id3_tags,
+        worker_share,
         extra_tags: args.extra_tags.clone(),
         track_tags: args.track_tags.clone(),
     });
@@ -2333,12 +2569,6 @@ pub async fn download_batch(
     } else {
         batch_work_dir.as_ref().unwrap().path().to_path_buf()
     };
-
-    let concurrency = settings::resolve_batch_concurrency(&app, args.concurrency)
-        .await
-        .max(1);
-    logger::info(format!("Batch concurrency: {concurrency}"));
-    let semaphore = Arc::new(Semaphore::new(concurrency));
 
     let names = Arc::new(OutputNames::default());
     let covers = Arc::new(SharedCoverCache::default());
@@ -2532,5 +2762,73 @@ mod cover_cache_tests {
 
         cache.forget("https://example.invalid/art.jpg");
         assert!(cache.cell("https://example.invalid/art.jpg").get().is_none());
+    }
+
+    #[test]
+    fn effective_track_tags_override_artist_without_duplicates() {
+        let track = Track {
+            id: "vid1".to_string(),
+            title: "Song".to_string(),
+            artist: "Noisy, Writer, Alias".to_string(),
+            album: "Album".to_string(),
+            album_artist: None,
+            year: "2024".to_string(),
+            track_number: 1,
+            total_tracks: 1,
+            duration: 180,
+            cover_url: String::new(),
+            preview_url: None,
+            not_found_on_youtube: false,
+        };
+        let mut track_tags = HashMap::new();
+        track_tags.insert(
+            "vid1".to_string(),
+            vec![("artist".to_string(), "Primary, Featured".to_string())],
+        );
+        let opts = DownloadOptions {
+            format: "opus".to_string(),
+            bitrate: "lossless".to_string(),
+            sample_rate: None,
+            video_quality: None,
+            ytdlp_clients: None,
+            naming_pattern: "number_title".to_string(),
+            embed_id3_tags: true,
+            worker_share: 1,
+            youtube_cookies: None,
+            cookies_from_browser: None,
+            extra_tags: vec![("artist".to_string(), "Global Override".to_string())],
+            track_tags,
+        };
+        let tags = effective_track_tags(&track, &opts);
+        let artist_entries: Vec<&str> = tags
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("artist"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(artist_entries, vec!["Primary, Featured"]);
+    }
+
+    #[test]
+    fn merge_probed_tags_preserves_format_tags_with_stream_precedence() {
+        let probe = serde_json::json!({
+            "format": {
+                "tags": {
+                    "TITLE": "Format Title",
+                    "ARTIST": "Format Artist",
+                    "ALBUM": "Album Name"
+                }
+            },
+            "streams": [
+                {
+                    "tags": {
+                        "title": "Stream Title"
+                    }
+                }
+            ]
+        });
+        let merged = merge_probed_tags(&probe);
+        assert!(merged.iter().any(|(k, v)| k == "title" && v == "Stream Title"));
+        assert!(merged.iter().any(|(k, v)| k == "ARTIST" && v == "Format Artist"));
+        assert!(merged.iter().any(|(k, v)| k == "ALBUM" && v == "Album Name"));
     }
 }

@@ -5,8 +5,7 @@ use std::env;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
 
 use clap::Parser;
 use directories::ProjectDirs;
@@ -17,13 +16,13 @@ use sonic_core::host::{
     BoxFuture, Host, HostRef, ProcessChild, ProcessEvent, ProcessOutput, SpawnedProcess,
 };
 use sonic_core::{
-    analyze_with_hints_and_exclusions, download_batch, download_track, AnalyzeResult, AppError,
-    AppResult,
+    analyze_with_hints_exclusions_and_credits, download_batch, download_track, AnalyzeResult,
+    AppError, AppResult,
 };
 use sonic_core::{DownloadBatchArgs, DownloadTrackArgs};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
+use tokio::process::Command;
+use tokio::sync::{mpsc, Notify};
 
 const BINARIES_DIR_ENV: &str = "SONIC_BINARIES_DIR";
 
@@ -49,6 +48,10 @@ struct Cli {
     /// Performer credit that must survive YTM writer/producer filtering.
     #[arg(long = "performer-hint", value_name = "NAME", hide = true)]
     performer_hints: Vec<String>,
+
+    /// Credited YTM artist candidate (kept unless contradicted by description roles).
+    #[arg(long = "ytm-credit", value_name = "NAME", hide = true)]
+    ytm_credits: Vec<String>,
 
     /// Exact video id already owned by an earlier release; never download it.
     #[arg(long = "exclude-track", value_name = "VIDEO_ID", hide = true)]
@@ -143,14 +146,16 @@ struct Cli {
     verbose: bool,
 }
 
-struct CliProcessChild(Arc<Mutex<Option<Child>>>);
+struct CliProcessChild {
+    killed: Arc<std::sync::atomic::AtomicBool>,
+    notify: Arc<Notify>,
+}
 
 impl ProcessChild for CliProcessChild {
     fn kill(&self) -> io::Result<()> {
-        let mut guard = self.0.lock().unwrap();
-        if let Some(child) = guard.as_mut() {
-            child.start_kill()?;
-        }
+        self.killed
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.notify.notify_one();
         Ok(())
     }
 }
@@ -242,70 +247,73 @@ impl Host for CliHost {
         let stderr = child.stderr.take().expect("stderr piped");
         let (tx, events) = mpsc::channel(64);
 
-        let out_tx = tx.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if out_tx
-                    .send(ProcessEvent::Stdout(line.into_bytes()))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-
-        let err_tx = tx.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if err_tx
-                    .send(ProcessEvent::Stderr(line.into_bytes()))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-
-        let child_handle = Arc::new(Mutex::new(Some(child)));
-        let wait_handle = child_handle.clone();
-        let done_tx = tx.clone();
-        tokio::spawn(async move {
-            // Poll with try_wait so the child stays in the shared handle and
-            // can still be killed if a cancel path needs it.
+        async fn pump_lines<R: tokio::io::AsyncRead + Unpin>(
+            reader: R,
+            tx: mpsc::Sender<ProcessEvent>,
+            is_stderr: bool,
+        ) {
+            let mut br = BufReader::new(reader);
+            let mut buf = Vec::with_capacity(512);
             loop {
-                let outcome = {
-                    let mut guard = wait_handle.lock().unwrap();
-                    match guard.as_mut() {
-                        Some(child) => match child.try_wait() {
-                            Ok(Some(status)) => Some(Ok(status.code().unwrap_or(-1))),
-                            Ok(None) => None,
-                            Err(e) => Some(Err(e.to_string())),
-                        },
-                        None => None,
+                buf.clear();
+                match br.read_until(b'\n', &mut buf).await {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                            buf.pop();
+                        }
+                        let ev = if is_stderr {
+                            ProcessEvent::Stderr(std::mem::take(&mut buf))
+                        } else {
+                            ProcessEvent::Stdout(std::mem::take(&mut buf))
+                        };
+                        if tx.send(ev).await.is_err() {
+                            break;
+                        }
                     }
-                };
-                match outcome {
-                    Some(Ok(code)) => {
-                        let _ = done_tx.send(ProcessEvent::Terminated(Some(code))).await;
-                        return;
-                    }
-                    Some(Err(e)) => {
-                        let _ = done_tx.send(ProcessEvent::Error(e)).await;
-                        return;
-                    }
-                    None => {}
+                    Err(_) => break,
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+
+        let out_handle = tokio::spawn(pump_lines(stdout, tx.clone(), false));
+        let err_handle = tokio::spawn(pump_lines(stderr, tx.clone(), true));
+
+        let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let killed_wait = killed.clone();
+        let notify_wait = notify.clone();
+        let done_tx = tx.clone();
+
+        tokio::spawn(async move {
+            let status = if killed_wait.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = child.start_kill();
+                child.wait().await
+            } else {
+                tokio::select! {
+                    res = child.wait() => res,
+                    _ = notify_wait.notified() => {
+                        let _ = child.start_kill();
+                        child.wait().await
+                    }
+                }
+            };
+            // Ensure stdout/stderr lines are flushed before emitting Terminated.
+            let _ = out_handle.await;
+            let _ = err_handle.await;
+            match status {
+                Ok(st) => {
+                    let _ = done_tx.send(ProcessEvent::Terminated(st.code())).await;
+                }
+                Err(e) => {
+                    let _ = done_tx.send(ProcessEvent::Error(e.to_string())).await;
+                }
             }
         });
 
         Ok(SpawnedProcess {
             events,
-            child: Arc::new(CliProcessChild(child_handle)),
+            child: Arc::new(CliProcessChild { killed, notify }),
         })
     }
 
@@ -391,6 +399,7 @@ async fn apply_settings(cli: &Cli, host: &HostRef) -> AppResult<()> {
                 sonic_core::settings::MAX_BATCH_CONCURRENCY,
             )),
             ytdlp_clients: clients,
+            ..Default::default()
         };
         sonic_core::settings::use_in_memory_settings(settings);
         sonic_core::settings::sync_persisted_youtube_cookies(host).await;
@@ -470,10 +479,21 @@ async fn run(cli: Cli) -> AppResult<PathBuf> {
         .url
         .clone()
         .ok_or_else(|| AppError::Other("--url is required".to_string()))?;
-    let analysis = analyze_with_hints_and_exclusions(
-        host.clone(), url, &cli.performer_hints, &cli.exclude_tracks,
+    let analysis = match analyze_with_hints_exclusions_and_credits(
+        host.clone(),
+        url,
+        &cli.performer_hints,
+        &cli.exclude_tracks,
+        &cli.ytm_credits,
     )
-    .await?;
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            progress.finish();
+            return Err(e);
+        }
+    };
     let save_in_folder = cli.mode == "folder";
     let embed_id3_tags = !cli.no_id3;
 
@@ -494,6 +514,8 @@ async fn run(cli: Cli) -> AppResult<PathBuf> {
                 album_name: cli.playlist_name.clone(),
                 extra_tags,
                 track_tags,
+                output_dir_override: None,
+                worker_share: None,
             };
             let path = download_track(host, track, opts).await;
             progress.finish();

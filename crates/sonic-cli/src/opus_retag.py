@@ -5,15 +5,24 @@ from pathlib import Path
 
 CRC_POLY = 0x04c11db7
 
+
+def _build_crc_table():
+    table = []
+    for i in range(256):
+        r = i << 24
+        for _ in range(8):
+            r = ((r << 1) ^ CRC_POLY) & 0xffffffff if (r & 0x80000000) else ((r << 1) & 0xffffffff)
+        table.append(r)
+    return tuple(table)
+
+
+_CRC_TABLE = _build_crc_table()
+
+
 def ogg_crc(data: bytes) -> int:
     crc = 0
     for byte in data:
-        crc ^= byte << 24
-        for _ in range(8):
-            if crc & 0x80000000:
-                crc = ((crc << 1) ^ CRC_POLY) & 0xffffffff
-            else:
-                crc = (crc << 1) & 0xffffffff
+        crc = ((crc << 8) ^ _CRC_TABLE[((crc >> 24) ^ byte) & 0xff]) & 0xffffffff
     return crc
 
 
@@ -31,11 +40,17 @@ def build_page(ht, granule, serial, seq, table, payload):
 
 def parse(data):
     pages, off = [], 0
-    while off < len(data):
-        assert data[off:off + 4] == b'OggS', f'bad page at {off}'
+    total = len(data)
+    while off < total:
+        if off + 27 > total or data[off:off + 4] != b'OggS':
+            raise RuntimeError(f'bad page at {off}')
         n = data[off + 26]
+        if off + 27 + n > total:
+            raise RuntimeError(f'truncated page header at {off}')
         table = data[off + 27:off + 27 + n]
         plen = sum(table)
+        if off + 27 + n + plen > total:
+            raise RuntimeError(f'truncated page payload at {off}')
         payload = data[off + 27 + n:off + 27 + n + plen]
         pages.append({
             'ht': data[off + 5],
@@ -53,25 +68,28 @@ def parse(data):
 
 def packets_for(pages):
     """Return list of (packet_bytes, [page indices]) for one logical stream."""
-    out, buf, owners = [], b'', []
+    out, buf, owners = [], bytearray(), []
     for i, page in enumerate(pages):
         pos = 0
         for lacing in page['table']:
-            buf += page['payload'][pos:pos + lacing]
+            buf.extend(page['payload'][pos:pos + lacing])
             pos += lacing
             owners.append(i)
             if lacing < 255:
-                out.append((buf, owners))
-                buf, owners = b'', []
+                out.append((bytes(buf), owners))
+                buf, owners = bytearray(), []
     return out
 
 
 def patch(data: bytes, year: str) -> bytes:
     pages = parse(data)
+    if not pages:
+        raise RuntimeError('empty Ogg stream')
     # sanity check CRC implementation against the first page
     p0 = pages[0]
     check = build_page(p0['ht'], p0['granule'], p0['serial'], p0['seq'], p0['table'], p0['payload'])
-    assert check == p0['raw'], 'CRC implementation mismatch'
+    if check != p0['raw']:
+        raise RuntimeError('CRC implementation mismatch')
 
     found = None
     for page in pages:

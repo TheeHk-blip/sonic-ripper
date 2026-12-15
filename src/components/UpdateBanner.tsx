@@ -29,6 +29,9 @@ export function UpdateBanner() {
   };
 
   const installUpdate = async () => {
+    if (status === 'downloading' || status === 'installing') return;
+    setStatus('downloading');
+    setProgress(0);
     queueReleaseNotes(update.version, update.body);
 
     try {

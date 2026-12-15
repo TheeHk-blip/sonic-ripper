@@ -25,6 +25,10 @@
 | **Bot Detection Bypass**   | Extract cookies from your browser profile (Chrome, Firefox, Safari, Edge, Brave, Opera, Vivaldi) or manually paste Netscape-format cookies. |
 | **Virtualized Track List** | Smooth scrolling with per-row height measurement for thousands of tracks.                                                                   |
 | **Built-in Media Player**  | Inline YouTube preview within the app.                                                                                                      |
+| **Artist Catalog**         | Discover an artist's albums, EPs, and singles via Wikipedia + YouTube Music index and batch-download them directly from the desktop app.    |
+| **Tag Fixer**              | Clean up and normalize `artist` metadata tags across existing artist library folders using local caches, YTM credits, and performer rules.  |
+| **Network Speed Limit**    | Throttle download bandwidth globally in KB/s from the titlebar/status control.                                                              |
+| **System Tray**            | Optional close-to-tray and minimize-to-tray behavior so background downloads can keep running quietly.                                      |
 | **Cross-Platform**         | Packaged as AppImage (Linux), with Windows and macOS builds supported.                                                                      |
 
 ## Installation
@@ -84,6 +88,13 @@ Runs Vite in development mode with Tauri. App runs at `http://localhost:1420` by
 - Click the play icon on any track row to open the inline YouTube preview player at the bottom of the window.
 - Expand/collapse the video component using the TV icon (YouTube tracks only).
 
+### 5. Artist Catalog & Tag Fixer
+
+- Switch between **Single / Playlist**, **Artist Catalog**, and **Tag Fixer** modes from the header navigation.
+- **Artist Catalog** discovers an artist's discography (albums, EPs, singles) and lets you select and batch-download releases into your library folder.
+- **Tag Fixer** scans an existing artist folder and rewrites noisy `artist` tags to primary + featured performers only.
+- Use the **Network Speed** control to cap aggregate download bandwidth (`KB/s`) or toggle **Close to Tray** / **Minimize to Tray** in settings.
+
 ## CLI Usage
 
 `sonic-cli` is a command-line frontend built on the **same `sonic-core` engine** as the desktop app — identical source analysis, YouTube matching, format conversion, tagging, naming, and ZIP logic.
@@ -101,7 +112,7 @@ The sidecars can also be supplied with `--binaries-dir <DIR>` or the `SONIC_BINA
 
 ### Install to your PATH
 
-The installer downloads `sonic-cli`, the three sidecars, and all `ytm-*` / helper `.py` files from `crates/sonic-cli/src`. Tools go in `~/.sonic-cli`, and `get-catalog` plus `sonic-cli` launchers go in `~/.local/bin` (added to your PATH automatically).
+The installer downloads `sonic-cli`, the three sidecars, and all `ytm-*` / helper `.py` files from `crates/sonic-cli/src`. Tools go in `~/.sonic-cli`, and `get-catalog`, `fix-artist-tags`, and `sonic-cli` launchers go in `~/.local/bin` (added to your PATH automatically).
 
 macOS / Linux:
 
@@ -166,19 +177,23 @@ The CLI keeps its own `settings.json` (under the OS app data dir for `sonic-ripp
 
 All settings are stored in the Tauri backend and persist between sessions. The default configuration:
 
-| Setting              | Default               | Description                          |
-| -------------------- | --------------------- | ------------------------------------ |
-| `format`             | `flac`                | Output audio format                  |
-| `bitrate`            | `lossless`            | Audio bitrate (ignored for FLAC/WAV) |
-| `saveInFolder`       | `true`                | Save to folder vs. ZIP               |
-| `skipMissingTracks`  | `true`                | Skip failed tracks in batch          |
-| `namingPattern`      | `number_artist_title` | File naming scheme                   |
-| `embedId3Tags`       | `true`                | Embed ID3 metadata                   |
-| `youtubeCookies`     | _(empty)_             | Manual Netscape cookie text          |
-| `cookiesFromBrowser` | _(empty)_             | Browser profile extraction mode      |
-| `sampleRate`         | `44100`               | Lossless sample rate                 |
-| `videoQuality`       | _(undefined)_         | Video resolution (MP4 only)          |
-| `downloadFolder`     | `null`                | Path to selected download folder     |
+| Setting              | Default               | Description                            |
+| -------------------- | --------------------- | -------------------------------------- |
+| `format`             | `flac`                | Output audio format                    |
+| `bitrate`            | `lossless`            | Audio bitrate (ignored for FLAC/WAV)   |
+| `saveInFolder`       | `true`                | Save to folder vs. ZIP                 |
+| `skipMissingTracks`  | `true`                | Skip failed tracks in batch            |
+| `namingPattern`      | `number_artist_title` | File naming scheme                     |
+| `embedId3Tags`       | `true`                | Embed ID3 metadata                     |
+| `youtubeCookies`     | _(empty)_             | Manual Netscape cookie text            |
+| `cookiesFromBrowser` | _(empty)_             | Browser profile extraction mode        |
+| `sampleRate`         | `44100`               | Lossless sample rate                   |
+| `videoQuality`       | _(undefined)_         | Video resolution (MP4 only)            |
+| `downloadFolder`     | `null`                | Path to selected download folder       |
+| `concurrency`        | `6`                   | Parallel batch downloads (1–16)        |
+| `speedLimitKbps`     | `null`                | Global download speed cap in KB/s      |
+| `closeToTray`        | `true`                | Hide window to system tray on close    |
+| `minimizeToTray`     | `false`               | Hide window to system tray on minimize |
 
 ### YouTube Bot Detection Bypass
 
@@ -205,14 +220,22 @@ src/
 ├── App.css           # Tailwind base + custom CSS variables (theme colors, fonts)
 ├── types.ts          # TypeScript interfaces (Track, DownloadSettings, AudioFormat, etc.)
 ├── components/       # UI components
-│   ├── MediaPlayer.tsx      # Inline YouTube player
-│   ├── SettingsPanel.tsx    # Configuration panel
-│   ├── StepProgress.tsx     # Step wizard progress indicator
-│   ├── TrackListHeader.tsx  # Track count display
-│   └── TrackRow.tsx         # Individual track row with progress
+│   ├── CatalogView.tsx          # Artist catalog discovery & batch download view
+│   ├── LogPanel.tsx             # Live log viewer
+│   ├── MediaPlayer.tsx          # Inline YouTube player
+│   ├── NetworkSpeedControl.tsx  # Global bandwidth cap control
+│   ├── PathFinderSettings.tsx   # Spotify Pathfinder token/hash settings
+│   ├── SettingsPanel.tsx        # Configuration panel
+│   ├── StepProgress.tsx         # Step wizard progress indicator
+│   ├── TagFixerView.tsx         # Artist tag cleanup view
+│   ├── Titlebar.tsx             # Custom window titlebar
+│   ├── TrackListHeader.tsx      # Track count display
+│   ├── TrackRow.tsx             # Individual track row with progress
+│   └── UpdateBanner.tsx         # App update notification banner
 ├── lib/
 │   ├── api.ts           # Tauri RPC wrappers (analyze, download, settings)
-│   └── useVirtualizer.tsx   # Virtualized list with dynamic row heights
+│   ├── network.ts       # Network speed formatting helpers
+│   └── useVirtualizer.ts    # Virtualized list with dynamic row heights
 └── lib/                 (other lib files)
 src-tauri/
 ├── tauri.conf.json    # Tauri config (window size, CSP, binaries, targets)
@@ -223,11 +246,18 @@ src-tauri/
 └── src/
     ├── lib.rs         # Thin Tauri command wrappers + setup
     ├── host.rs        # TauriHost: implements sonic-core::Host
+    ├── tray.rs        # System tray setup and close/minimize handlers
     └── main.rs        # Binary entry point
 crates/
 ├── sonic-core/        # Shared engine (analysis, download, settings, naming, tags)
-│   └── src/host.rs    # Host seam: processes, events, data dir, cancellation
-└── sonic-cli/         # CLI frontend + its CliHost implementation
+│   └── src/
+│       ├── catalog.rs     # Artist catalog discovery & download orchestration
+│       ├── host.rs        # Host seam: processes, events, data dir, cancellation
+│       ├── network.rs     # Speed limit state & network status events
+│       ├── tag_fixer.rs   # Artist folder tag cleanup engine
+│       ├── wiki.rs        # Wikipedia discography lookup
+│       └── ytm_index.rs   # YouTube Music artist index builder
+└── sonic-cli/         # CLI frontend + its CliHost implementation + YTM Python helpers
 ```
 
 ### Key Development Commands
