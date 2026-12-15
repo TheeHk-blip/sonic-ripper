@@ -116,9 +116,23 @@ jobs:
           echo "Extracting $APPIMAGE to check for bundled GStreamer plugins"
           "$APPIMAGE" --appimage-extract > /dev/null
 
-          PLUGIN_DIR=$(find squashfs-root -type d -iname "gstreamer-1.0" | head -n 1)
-          if [ -z "$PLUGIN_DIR" ]; then
+          PLUGIN_DIRS=$(find squashfs-root -type d -iname "gstreamer-1.0")
+          if [ -z "$PLUGIN_DIRS" ]; then
             echo "::error::No gstreamer-1.0 plugin directory found in bundled AppImage — video/audio playback will fail at runtime"
+            rm -rf squashfs-root
+            exit 1
+          fi
+
+          PLUGIN_DIR=""
+          while IFS= read -r d; do
+            if [ "$(find "$d" -name "*.so" | wc -l)" -gt 0 ]; then
+              PLUGIN_DIR="$d"
+              break
+            fi
+          done <<< "$PLUGIN_DIRS"
+
+          if [ -z "$PLUGIN_DIR" ]; then
+            echo "::error::gstreamer-1.0 directory exists but contains no .so plugins (checked: $PLUGIN_DIRS)"
             rm -rf squashfs-root
             exit 1
           fi
@@ -128,11 +142,6 @@ jobs:
 
           PLUGIN_COUNT=$(find "$PLUGIN_DIR" -name "*.so" | wc -l)
           echo "Bundled $PLUGIN_COUNT GStreamer plugin(s)"
-          if [ "$PLUGIN_COUNT" -lt 1 ]; then
-            echo "::error::gstreamer-1.0 directory exists but contains no .so plugins"
-            rm -rf squashfs-root
-            exit 1
-          fi
 
           # Sanity-check for the specific decoders YouTube embeds need
           for lib in libgstlibav libgstvpx libgstopus; do
