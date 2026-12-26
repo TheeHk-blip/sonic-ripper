@@ -15,6 +15,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, Notify};
 
 use crate::cli::Cli;
+#[cfg(unix)]
 use crate::detach;
 use crate::progress::Progress;
 
