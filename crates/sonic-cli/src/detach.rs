@@ -1,18 +1,25 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
+#[cfg(unix)]
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use sonic_core::{AppError, AppResult};
 
 const MAX_SLUG_LEN: usize = 48;
+#[cfg(unix)]
 const TERM_WAIT_STEPS: usize = 30;
+#[cfg(unix)]
 const TERM_WAIT_STEP: Duration = Duration::from_millis(100);
+#[cfg(unix)]
 const KILL_WAIT_STEPS: usize = 10;
+#[cfg(unix)]
 const KILL_WAIT_STEP: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone)]
