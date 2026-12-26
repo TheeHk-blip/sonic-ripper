@@ -63,7 +63,7 @@ pub fn format_speed(bytes_per_sec: u64) -> String {
 }
 
 pub fn format_limit_kbps(kbps: u64) -> String {
-    if kbps >= 1024 && kbps % 1024 == 0 {
+    if kbps >= 1024 && kbps.is_multiple_of(1024) {
         format!("{} MB/s", kbps / 1024)
     } else if kbps >= 1024 {
         format!("{:.1} MB/s", kbps as f64 / 1024.0)
@@ -115,7 +115,22 @@ pub fn sync_window_toggle_label(app: &AppHandle<Wry>, visible: bool) {
     });
 }
 
+static LAST_TRAY_STATUS: std::sync::Mutex<Option<NetworkStatus>> = std::sync::Mutex::new(None);
+
 pub fn sync_network_status(app: &AppHandle<Wry>, status: NetworkStatus) {
+    let limit_changed = {
+        let mut last = LAST_TRAY_STATUS.lock().unwrap_or_else(|e| e.into_inner());
+        if last.as_ref() == Some(&status) {
+            return;
+        }
+        let changed = last
+            .as_ref()
+            .map(|prev| prev.limit_kbps != status.limit_kbps)
+            .unwrap_or(true);
+        *last = Some(status.clone());
+        changed
+    };
+
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         let Some(state) = app_handle.try_state::<TrayState>() else {
@@ -134,23 +149,25 @@ pub fn sync_network_status(app: &AppHandle<Wry>, status: NetworkStatus) {
         let menu_text = format!("Speed: {speed_part}{cap_part}");
         let _ = state.speed_item.set_text(menu_text);
 
-        let mut matched_preset = false;
-        for (preset_limit, item) in &state.limit_presets {
-            let is_match = *preset_limit == status.limit_kbps;
-            if is_match {
-                matched_preset = true;
+        if limit_changed {
+            let mut matched_preset = false;
+            for (preset_limit, item) in &state.limit_presets {
+                let is_match = *preset_limit == status.limit_kbps;
+                if is_match {
+                    matched_preset = true;
+                }
+                let _ = item.set_checked(is_match);
             }
-            let _ = item.set_checked(is_match);
-        }
 
-        if let Some(custom_kbps) = status.limit_kbps.filter(|_| !matched_preset) {
-            let _ = state
-                .limit_custom
-                .set_text(format!("Custom ({})", format_limit_kbps(custom_kbps)));
-            let _ = state.limit_custom.set_checked(true);
-        } else {
-            let _ = state.limit_custom.set_text("Custom (Set in App)");
-            let _ = state.limit_custom.set_checked(false);
+            if let Some(custom_kbps) = status.limit_kbps.filter(|_| !matched_preset) {
+                let _ = state
+                    .limit_custom
+                    .set_text(format!("Custom ({})", format_limit_kbps(custom_kbps)));
+                let _ = state.limit_custom.set_checked(true);
+            } else {
+                let _ = state.limit_custom.set_text("Custom (Set in App)");
+                let _ = state.limit_custom.set_checked(false);
+            }
         }
 
         if let Some(tray) = app_handle.tray_by_id(&state.tray_id) {
@@ -167,7 +184,13 @@ pub fn sync_network_status(app: &AppHandle<Wry>, status: NetworkStatus) {
 }
 
 pub fn init_tray(app: &AppHandle<Wry>, initial_status: &NetworkStatus) -> tauri::Result<()> {
-    let toggle_item = MenuItem::with_id(app, "tray_toggle_window", "Hide to Tray", true, None::<&str>)?;
+    let toggle_item = MenuItem::with_id(
+        app,
+        "tray_toggle_window",
+        "Hide to Tray",
+        true,
+        None::<&str>,
+    )?;
     let speed_item = MenuItem::with_id(
         app,
         "tray_speed_info",
@@ -229,6 +252,11 @@ pub fn init_tray(app: &AppHandle<Wry>, initial_status: &NetworkStatus) -> tauri:
             }
             if id == "tray_quit" {
                 ALLOW_EXIT.store(true, Ordering::SeqCst);
+                if let Some(host_state) = app.try_state::<HostRef>() {
+                    let host = host_state.inner();
+                    sonic_core::cancel_artist_catalog(host);
+                    host.registry().cancel_all();
+                }
                 app.exit(0);
                 return;
             }
@@ -247,21 +275,19 @@ pub fn init_tray(app: &AppHandle<Wry>, initial_status: &NetworkStatus) -> tauri:
                 }
             }
         })
-        .on_tray_icon_event(|tray, event| {
-            match event {
-                TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                }
-                | TrayIconEvent::DoubleClick {
-                    button: MouseButton::Left,
-                    ..
-                } => {
-                    toggle_main_window(tray.app_handle());
-                }
-                _ => {}
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
             }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => {
+                toggle_main_window(tray.app_handle());
+            }
+            _ => {}
         });
 
     if let Some(icon) = app.default_window_icon().cloned() {

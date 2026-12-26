@@ -57,7 +57,8 @@ impl Host for TauriHost {
                 println!("[{level}] {msg}");
             }
         } else if event == "network-status" {
-            if let Ok(status) = serde_json::from_value::<sonic_core::NetworkStatus>(payload.clone()) {
+            if let Ok(status) = serde_json::from_value::<sonic_core::NetworkStatus>(payload.clone())
+            {
                 crate::tray::sync_network_status(&self.app, status);
             }
         }
@@ -68,7 +69,11 @@ impl Host for TauriHost {
         self.registry.clone()
     }
 
-    fn run_output(&self, name: &str, args: Vec<String>) -> BoxFuture<'_, io::Result<ProcessOutput>> {
+    fn run_output(
+        &self,
+        name: &str,
+        args: Vec<String>,
+    ) -> BoxFuture<'_, io::Result<ProcessOutput>> {
         let name = name.to_string();
         Box::pin(async move {
             let output = self

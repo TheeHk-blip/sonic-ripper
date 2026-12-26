@@ -296,14 +296,18 @@ jobs:
             --pattern "*_amd64.AppImage" \
             --pattern "*_amd64.AppImage.sig"
 
-      - name: Point latest.json at the final Linux signature
+      - name: Point latest.json at the final Linux signature and release notes
         run: |
-          python3 - <<'EOF'
-          import glob, json
+          BODY="$(gh release view "${{ github.ref_name }}" --repo "${{ github.repository }}" --json body -q .body || true)"
+          RELEASE_BODY="$BODY" python3 - <<'EOF'
+          import glob, json, os
           sig = open(glob.glob('dl/*_amd64.AppImage.sig')[0]).read().strip()
           d = json.load(open('dl/latest.json'))
           for k in ('linux-x86_64', 'linux-x86_64-appimage'):
               d['platforms'][k]['signature'] = sig
+          body = os.environ.get('RELEASE_BODY', '').strip()
+          if body:
+              d['notes'] = body
           json.dump(d, open('dl/latest.json', 'w'), indent=2)
           EOF
           gh release upload "${{ github.ref_name }}" dl/latest.json --repo "${{ github.repository }}" --clobber

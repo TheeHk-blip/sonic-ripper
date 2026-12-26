@@ -14,19 +14,14 @@ use crate::logger;
 use crate::spotify::decode_html;
 use crate::ytm_index::slug;
 
-const WIKI_UA: &str = "sonic-ytm-batch/1.0 (local music library use)";
-
-static WIKI_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
-        .user_agent(WIKI_UA)
-        .timeout(Duration::from_secs(30))
-        .build()
-        .expect("failed to build Wikipedia HTTP client")
-});
+const WIKI_UA: &str = concat!(
+    "sonic-ripper/",
+    env!("CARGO_PKG_VERSION"),
+    " (local music library use)"
+);
 
 static TAG_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"<[^>]+>").unwrap());
-static NUM_ENTITY_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"&#(x?[0-9A-Fa-f]+);").unwrap());
+static NUM_ENTITY_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"&#(x?[0-9A-Fa-f]+);").unwrap());
 static CELL_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?s)<t[hd][^>]*>(.*?)</t[hd]>").unwrap());
 static TABLE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?s)<table.*?</table>").unwrap());
 static ROW_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?s)<tr.*?</tr>").unwrap());
@@ -38,8 +33,7 @@ static PAREN_ANY_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\([^)]*\)").unwrap(
 static BULLET_LINE_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^\s*((?:19|20)\d{2})\s*[-–—:]\s*(.+)$").unwrap());
 static REF_NUM_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\[\s*(?:nb\s*)?\d*\s*\]").unwrap());
-static REF_ALPHA_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\[\s*[A-Za-z]?\s*\d*\s*\]").unwrap());
+static REF_ALPHA_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\[\s*[A-Za-z]?\s*\d*\s*\]").unwrap());
 static INNER_PAREN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\([^()]*\)").unwrap());
 static AKA_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\s+(?:aka|reissued)\b").unwrap());
 static TABLE_FEAT_RE: Lazy<Regex> =
@@ -72,12 +66,12 @@ fn unescape_html(raw: &str) -> String {
     NUM_ENTITY_RE
         .replace_all(&basic, |caps: &regex::Captures| {
             let code = &caps[1];
-            let parsed = if let Some(hex) = code.strip_prefix('x').or_else(|| code.strip_prefix('X'))
-            {
-                u32::from_str_radix(hex, 16).ok()
-            } else {
-                code.parse::<u32>().ok()
-            };
+            let parsed =
+                if let Some(hex) = code.strip_prefix('x').or_else(|| code.strip_prefix('X')) {
+                    u32::from_str_radix(hex, 16).ok()
+                } else {
+                    code.parse::<u32>().ok()
+                };
             parsed
                 .and_then(char::from_u32)
                 .map(|c| c.to_string())
@@ -102,19 +96,23 @@ fn row_cells(row: &str) -> Vec<String> {
 }
 
 fn extract_section<'a>(html: &'a str, start_id: &str, stop_ids: &[&str]) -> &'a str {
-    let Ok(start_re) = Regex::new(&format!(r#"id="{}""#, regex::escape(start_id))) else {
+    let start_marker = format!(r#"id="{start_id}""#);
+    let Some(pos) = html.find(&start_marker) else {
         return "";
     };
-    let Some(m) = start_re.find(html) else {
-        return "";
-    };
-    let rest = &html[m.end()..];
+    let rest = &html[pos + start_marker.len()..];
     let mut end = rest.len();
     for stop in stop_ids {
-        if let Ok(stop_re) = Regex::new(&format!(r#"id="{}(?:_|")"#, regex::escape(stop))) {
-            if let Some(hit) = stop_re.find(rest) {
-                end = end.min(hit.start());
+        let prefix = format!(r#"id="{stop}"#);
+        let mut search_from = 0;
+        while let Some(rel) = rest[search_from..end].find(&prefix) {
+            let abs = search_from + rel;
+            let after = abs + prefix.len();
+            if matches!(rest.as_bytes().get(after), Some(b'_') | Some(b'"')) {
+                end = end.min(abs);
+                break;
             }
+            search_from = after;
         }
     }
     &rest[..end]
@@ -129,15 +127,23 @@ async fn wiki_api(params: &[(&str, &str)]) -> AppResult<Value> {
             pairs.append_pair(k, v);
         }
     }
+    let client = crate::http::client();
     let mut last_err = String::from("Wikipedia request failed");
     for attempt in 0..4usize {
-        match WIKI_HTTP.get(url.clone()).send().await {
+        match client
+            .get(url.clone())
+            .header("User-Agent", WIKI_UA)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+        {
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 if resp.status().is_success() {
-                    return resp.json::<Value>().await.map_err(|e| {
-                        AppError::Other(format!("Wikipedia JSON parse error: {e}"))
-                    });
+                    return resp
+                        .json::<Value>()
+                        .await
+                        .map_err(|e| AppError::Other(format!("Wikipedia JSON parse error: {e}")));
                 }
                 last_err = format!("Wikipedia HTTP {code}");
                 if matches!(code, 429 | 503) && attempt < 3 {
@@ -179,10 +185,7 @@ fn page_variants(page: &str) -> Vec<String> {
     let base = DISCO_SUFFIX_RE.replace(page, "").trim().to_string();
     let mut bases = vec![base.clone()];
     if base.contains(" & ") || base.starts_with("& ") {
-        bases.push(
-            base.replace(" & ", " and ")
-                .replacen("& ", "and ", 1),
-        );
+        bases.push(base.replace(" & ", " and ").replacen("& ", "and ", 1));
     }
     if AND_WORD_RE.is_match(&base) {
         bases.push(AND_WORD_RE.replace_all(&base, " & ").into_owned());
@@ -356,7 +359,11 @@ fn parse_albums(html: &str) -> Vec<WikiEntry> {
         "Mixtapes",
         &["Singles", "Music_videos", "Other_appearances", "EPs"],
     );
-    let ep_sec = extract_section(html, "EPs", &["Singles", "Music_videos", "Other_appearances"]);
+    let ep_sec = extract_section(
+        html,
+        "EPs",
+        &["Singles", "Music_videos", "Other_appearances"],
+    );
 
     let mut out = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
@@ -448,10 +455,7 @@ async fn atomic_write_file(path: &Path, contents: &str) -> AppResult<()> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("cache");
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("cache");
     let tmp = path.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), stamp));
     if let Err(e) = tokio::fs::write(&tmp, contents).await {
         let _ = tokio::fs::remove_file(&tmp).await;
@@ -477,9 +481,13 @@ pub async fn load_or_fetch_discography(
     let albums_exists = tokio::fs::try_exists(&albums_path).await.unwrap_or(false);
     let singles_exists = tokio::fs::try_exists(&singles_path).await.unwrap_or(false);
     if albums_exists && singles_exists {
-        let albums_raw = tokio::fs::read_to_string(&albums_path).await.unwrap_or_default();
+        let albums_raw = tokio::fs::read_to_string(&albums_path)
+            .await
+            .unwrap_or_default();
         let albums = parse_albums_tsv(&albums_raw);
-        let singles_raw = tokio::fs::read_to_string(&singles_path).await.unwrap_or_default();
+        let singles_raw = tokio::fs::read_to_string(&singles_path)
+            .await
+            .unwrap_or_default();
         match serde_json::from_str::<Vec<WikiEntry>>(&singles_raw) {
             Ok(singles) => return Ok((albums, singles)),
             Err(e) => {

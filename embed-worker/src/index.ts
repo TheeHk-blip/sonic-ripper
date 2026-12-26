@@ -57,12 +57,16 @@ export default {
 	    }
 
 	    function onYouTubeIframeAPIReady() {
+	      var playerVars = { autoplay: 1, rel: 0, playsinline: 1 };
+	      if (location.origin && location.origin !== 'null') {
+	        playerVars.origin = location.origin;
+	      }
 	      player = new YT.Player('player', {
 	        host: 'https://www.youtube-nocookie.com',
 	        videoId: '${safeVideoId}',
 	        width: '100%',
 	        height: '100%',
-	        playerVars: { autoplay: 1, rel: 0, playsinline: 1, origin: location.origin },
+	        playerVars: playerVars,
 	        events: {
 	          onReady: function () { send('ready'); },
 	          onStateChange: function (e) { send('state', e.data); },
@@ -77,6 +81,8 @@ export default {
 		return new Response(html, {
 			headers: {
 				'Content-Type': 'text/html; charset=utf-8',
+				'Content-Security-Policy':
+					"frame-ancestors 'self' tauri://localhost http://tauri.localhost https://tauri.localhost http://localhost:1420",
 				'Referrer-Policy': 'strict-origin-when-cross-origin',
 				'X-Content-Type-Options': 'nosniff',
 				'Cache-Control': 'public, max-age=300',

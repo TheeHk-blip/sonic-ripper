@@ -12,6 +12,9 @@ export function SpotifyPathfinderSettings() {
   const clientToken = useSavedField('');
   const playlistHash = useSavedField('');
   const albumHash = useSavedField('');
+  const { setValue: setClientTokenValue, setSaved: setClientTokenSaved } = clientToken;
+  const { setValue: setPlaylistHashValue, setSaved: setPlaylistHashSaved } = playlistHash;
+  const { setValue: setAlbumHashValue, setSaved: setAlbumHashSaved } = albumHash;
   const [status, setStatus] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
 
@@ -25,12 +28,12 @@ export function SpotifyPathfinderSettings() {
           invoke<string | null>('get_album_hash_cmd'),
         ]);
         if (!active) return;
-        clientToken.setValue(currentToken ?? '');
-        clientToken.setSaved(currentToken ?? '');
-        playlistHash.setValue(currentPlaylistHash ?? '');
-        playlistHash.setSaved(currentPlaylistHash ?? '');
-        albumHash.setValue(currentAlbumHash ?? '');
-        albumHash.setSaved(currentAlbumHash ?? '');
+        setClientTokenValue(currentToken ?? '');
+        setClientTokenSaved(currentToken ?? '');
+        setPlaylistHashValue(currentPlaylistHash ?? '');
+        setPlaylistHashSaved(currentPlaylistHash ?? '');
+        setAlbumHashValue(currentAlbumHash ?? '');
+        setAlbumHashSaved(currentAlbumHash ?? '');
       } catch (err) {
         if (active) setStatus(`Failed to load Pathfinder settings: ${String(err)}`);
       } finally {
@@ -110,62 +113,88 @@ export function SpotifyPathfinderSettings() {
           the app just uses the embed fetch logic.
         </p>
         <br />
-        <div className="flex flex-col mx-2.5 gap-3">
-          <div>
-            <h3>STEP 1</h3>
-            <p>Open Spotify web and Dev Tools, then click a playlist or album.</p>
+        <details className="mt-2">
+          <summary className="cursor-pointer select-none font-semibold text-gold uppercase tracking-wider text-xs">
+            How to capture Pathfinder token &amp; query hashes (Steps 1–3)
+          </summary>
+          <div className="flex flex-col mx-2.5 mt-3 gap-3">
+            <div>
+              <h3>STEP 1</h3>
+              <p>Open Spotify web and Dev Tools, then click a playlist or album.</p>
+              <p>
+                Navigate to the Network tab and filter with the keyword{' '}
+                <span className="text-gold font-semibold">pathfinder</span>
+              </p>
+              <p>
+                Click through the queries and check the payload tab for one that lists operationName
+                as <span className="text-gold font-semibold">fetchPlaylist</span> or{' '}
+                <span className="text-gold font-semibold">getAlbum</span> as shown below.
+              </p>
+              <p>
+                These are two separate queries, each with its own hash:{' '}
+                <span className="text-gold font-semibold">fetchPlaylist</span>&apos;s hash only
+                helps with playlists, and <span className="text-gold font-semibold">getAlbum</span>
+                &apos;s helps with albums <em>and</em> singles. Fill in whichever field(s) match
+                what you want covered — playlists, albums/singles, or both. To fill in both,
+                you&apos;ll need to repeat steps 1–3 twice: once while a fetchPlaylist request is
+                selected, once while a getAlbum request is selected.
+              </p>
+              <p>
+                For a single, no request will fire unless you open the single&apos;s own page —
+                clicking play on it from a playlist, artist discography, or search results
+                won&apos;t trigger a getAlbum request. Since Spotify treats a single as a one-track
+                album, navigate to that release&apos;s own page first (the same way you&apos;d open
+                an album), and the getAlbum request will show up there.
+              </p>
+              <img
+                src="/operationName.png"
+                alt="Operation Name"
+                width={650}
+                height={400}
+                loading="lazy"
+                decoding="async"
+              />
+            </div>
+            <div>
+              <h3>STEP 2</h3>
+              <p>
+                In the same payload tab, click the extensions dropdown to get the sha256Hash for the
+                request you selected, as shown below
+              </p>
+              <img
+                src="/sha256Hash.png"
+                alt="sha256Hash"
+                width={650}
+                height={400}
+                loading="lazy"
+                decoding="async"
+              />
+            </div>
+            <div>
+              <h3>STEP 3</h3>
+              <p>
+                Navigate to the Headers tab of the same request, and look for the client token as
+                shown below
+              </p>
+              <img
+                src="/clientToken.png"
+                alt="Client Token"
+                width={650}
+                height={400}
+                loading="lazy"
+                decoding="async"
+              />
+            </div>
             <p>
-              Navigate to the Network tab and filter with the keyword{' '}
-              <span className="text-gold font-semibold">pathfinder</span>
+              Enter the client token once — it&apos;s shared by both queries. Enter each sha256Hash
+              into the field labeled for the operation it came from (fetchPlaylist → Playlist Query
+              Hash, getAlbum → Album Query Hash). That&apos;s it. Hashes rotate after a while but
+              the client token is only available when you have an active session. If at one point
+              resolution takes longer or metadata is not complete, re-capture whichever hash matches
+              what stopped working.
             </p>
-            <p>
-              Click through the queries and check the payload tab for one that lists operationName
-              as <span className="text-gold font-semibold">fetchPlaylist</span> or{' '}
-              <span className="text-gold font-semibold">getAlbum</span> as shown below.
-            </p>
-            <p>
-              These are two separate queries, each with its own hash:{' '}
-              <span className="text-gold font-semibold">fetchPlaylist</span>&apos;s hash only helps
-              with playlists, and <span className="text-gold font-semibold">getAlbum</span>&apos;s
-              helps with albums <em>and</em> singles. Fill in whichever field(s) match what you want
-              covered — playlists, albums/singles, or both. To fill in both, you&apos;ll need to
-              repeat steps 1–3 twice: once while a fetchPlaylist request is selected, once while a
-              getAlbum request is selected.
-            </p>
-            <p>
-              For a single, no request will fire unless you open the single&apos;s own page —
-              clicking play on it from a playlist, artist discography, or search results won&apos;t
-              trigger a getAlbum request. Since Spotify treats a single as a one-track album,
-              navigate to that release&apos;s own page first (the same way you&apos;d open an
-              album), and the getAlbum request will show up there.
-            </p>
-            <img src="/operationName.png" alt="Operation Name" width={650} height={400} />
           </div>
-          <div>
-            <h3>STEP 2</h3>
-            <p>
-              In the same payload tab, click the extensions dropdown to get the sha256Hash for the
-              request you selected, as shown below
-            </p>
-            <img src="/sha256Hash.png" alt="sha256Hash" width={650} height={400} />
-          </div>
-          <div>
-            <h3>STEP 3</h3>
-            <p>
-              Navigate to the Headers tab of the same request, and look for the client token as
-              shown below
-            </p>
-            <img src="/clientToken.png" alt="Client Token" width={650} height={400} />
-          </div>
-          <p>
-            Enter the client token once — it&apos;s shared by both queries. Enter each sha256Hash
-            into the field labeled for the operation it came from (fetchPlaylist → Playlist Query
-            Hash, getAlbum → Album Query Hash). That&apos;s it. Hashes rotate after a while but the
-            client token is only available when you have an active session. If at one point
-            resolution takes longer or metadata is not complete, re-capture whichever hash matches
-            what stopped working.
-          </p>
-        </div>
+        </details>
       </div>
       <div className="flex flex-row items-center justify-between gap-5 w-full">
         <div className="flex flex-col flex-1 border-2 gap-2.5 border-olive rounded-sm px-4 py-3">

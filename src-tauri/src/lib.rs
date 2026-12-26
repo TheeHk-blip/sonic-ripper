@@ -20,10 +20,8 @@ async fn set_spotify_client_token_cmd(token: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn get_spotify_client_token_cmd() -> Result<Option<String>, String> {
-    tokio::task::spawn_blocking(sonic_core::spotify::spotify_client_token)
-        .await
-        .map_err(|e| e.to_string())
+fn get_spotify_client_token_cmd() -> Option<String> {
+    sonic_core::spotify::spotify_client_token()
 }
 
 #[tauri::command]
@@ -34,10 +32,8 @@ async fn set_pathfinder_hash_cmd(hash: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn get_pathfinder_hash_cmd() -> Result<Option<String>, String> {
-    tokio::task::spawn_blocking(sonic_core::spotify::pathfinder_hash)
-        .await
-        .map_err(|e| e.to_string())
+fn get_pathfinder_hash_cmd() -> Option<String> {
+    sonic_core::spotify::pathfinder_hash()
 }
 
 #[tauri::command]
@@ -48,10 +44,8 @@ async fn set_album_hash_cmd(hash: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn get_album_hash_cmd() -> Result<Option<String>, String> {
-    tokio::task::spawn_blocking(sonic_core::spotify::get_album_hash)
-        .await
-        .map_err(|e| e.to_string())
+fn get_album_hash_cmd() -> Option<String> {
+    sonic_core::spotify::get_album_hash()
 }
 
 #[tauri::command]
@@ -64,7 +58,30 @@ fn log_frontend(level: String, msg: String) {
 }
 
 #[tauri::command]
-async fn analyze(state: tauri::State<'_, HostRef>, url: String) -> Result<sonic_core::AnalyzeResult, AppError> {
+fn get_recent_logs() -> Vec<sonic_core::logger::LogLine> {
+    sonic_core::logger::recent_logs()
+}
+
+#[tauri::command]
+async fn fetch_release_notes(version: String) -> Option<String> {
+    match sonic_core::update::fetch_release_by_version(sonic_core::update::DEFAULT_REPO, &version)
+        .await
+    {
+        Ok(release) => release.notes().map(ToOwned::to_owned),
+        Err(err) => {
+            sonic_core::logger::warn(format!(
+                "[ReleaseNotes] failed to fetch notes for v{version}: {err}"
+            ));
+            None
+        }
+    }
+}
+
+#[tauri::command]
+async fn analyze(
+    state: tauri::State<'_, HostRef>,
+    url: String,
+) -> Result<sonic_core::AnalyzeResult, AppError> {
     sonic_core::analyze(host(&state), url).await
 }
 
@@ -87,69 +104,77 @@ async fn download_batch(
 }
 
 #[tauri::command]
-async fn cancel_download(state: tauri::State<'_, HostRef>, track_id: String) -> Result<bool, String> {
-    let h = host(&state);
-    tokio::task::spawn_blocking(move || h.registry().cancel_track(&track_id))
-        .await
-        .map_err(|e| e.to_string())
+fn cancel_download(state: tauri::State<'_, HostRef>, track_id: String) -> bool {
+    state.registry().cancel_track(&track_id)
 }
 
 #[tauri::command]
-async fn cancel_batch(state: tauri::State<'_, HostRef>, track_ids: Vec<String>) -> Result<u32, String> {
-    let h = host(&state);
-    tokio::task::spawn_blocking(move || {
-        track_ids
-            .iter()
-            .filter(|id| h.registry().cancel_track(id))
-            .count() as u32
-    })
-    .await
-    .map_err(|e| e.to_string())
+fn cancel_batch(state: tauri::State<'_, HostRef>, track_ids: Vec<String>) -> u32 {
+    let reg = state.registry();
+    track_ids.iter().filter(|id| reg.cancel_track(id)).count() as u32
 }
 
 #[tauri::command]
-async fn get_settings(state: tauri::State<'_, HostRef>) -> AppResult<sonic_core::settings::AppSettings> {
+async fn get_settings(
+    state: tauri::State<'_, HostRef>,
+) -> AppResult<sonic_core::settings::AppSettings> {
     sonic_core::settings::get_settings(host(&state)).await
 }
 
 #[tauri::command]
 async fn set_download_folder(
+    app: tauri::AppHandle,
     state: tauri::State<'_, HostRef>,
     folder: String,
 ) -> AppResult<sonic_core::settings::AppSettings> {
-    sonic_core::settings::set_download_folder(host(&state), folder).await
+    let settings = sonic_core::settings::set_download_folder(host(&state), folder).await?;
+    let _ = app.emit("settings-updated", &settings);
+    Ok(settings)
 }
 
 #[tauri::command]
 async fn set_youtube_cookies(
+    app: tauri::AppHandle,
     state: tauri::State<'_, HostRef>,
     cookies: Option<String>,
 ) -> AppResult<sonic_core::settings::AppSettings> {
-    sonic_core::settings::set_youtube_cookies(host(&state), cookies).await
+    let settings = sonic_core::settings::set_youtube_cookies(host(&state), cookies).await?;
+    let _ = app.emit("settings-updated", &settings);
+    Ok(settings)
 }
 
 #[tauri::command]
 async fn set_cookies_from_browser(
+    app: tauri::AppHandle,
     state: tauri::State<'_, HostRef>,
     browser: Option<String>,
 ) -> AppResult<sonic_core::settings::AppSettings> {
-    sonic_core::settings::set_cookies_from_browser(host(&state), browser).await
+    let settings = sonic_core::settings::set_cookies_from_browser(host(&state), browser).await?;
+    let _ = app.emit("settings-updated", &settings);
+    Ok(settings)
 }
 
 #[tauri::command]
 async fn set_download_concurrency(
+    app: tauri::AppHandle,
     state: tauri::State<'_, HostRef>,
     concurrency: Option<usize>,
 ) -> AppResult<sonic_core::settings::AppSettings> {
-    sonic_core::settings::set_download_concurrency(host(&state), concurrency).await
+    let settings =
+        sonic_core::settings::set_download_concurrency(host(&state), concurrency).await?;
+    let _ = app.emit("settings-updated", &settings);
+    Ok(settings)
 }
 
 #[tauri::command]
 async fn set_ytdlp_clients(
+    app: tauri::AppHandle,
     state: tauri::State<'_, HostRef>,
     clients: Option<String>,
 ) -> AppResult<sonic_core::settings::AppSettings> {
-    sonic_core::settings::set_ytdlp_clients(host(&state), clients).await
+    let settings = sonic_core::settings::set_ytdlp_clients(host(&state), clients).await?;
+    let _ = app.emit("settings-updated", &settings);
+    Ok(settings)
 }
 
 #[tauri::command]
@@ -210,11 +235,8 @@ async fn download_artist_catalog(
 }
 
 #[tauri::command]
-async fn cancel_artist_catalog(state: tauri::State<'_, HostRef>) -> Result<bool, String> {
-    let h = host(&state);
-    tokio::task::spawn_blocking(move || sonic_core::cancel_artist_catalog(&h))
-        .await
-        .map_err(|e| e.to_string())
+fn cancel_artist_catalog(state: tauri::State<'_, HostRef>) -> bool {
+    sonic_core::cancel_artist_catalog(state.inner())
 }
 
 #[tauri::command]
@@ -238,10 +260,7 @@ pub fn run() {
             let runtime: HostRef = Arc::new(TauriHost::new(app.handle().clone()));
             app.manage(runtime.clone());
             sonic_core::logger::init(runtime.clone());
-            sonic_core::logger::info(format!(
-                "SonicRipper {}",
-                app.package_info().version
-            ));
+            sonic_core::logger::info(format!("SonicRipper {}", app.package_info().version));
 
             let sync_host = runtime.clone();
             if let Ok(persisted) =
@@ -274,16 +293,18 @@ pub fn run() {
                     tray::hide_main_window(window.app_handle());
                 }
             }
-            tauri::WindowEvent::Resized(_) => {
-                if tray::minimize_to_tray_enabled() && window.is_minimized().unwrap_or(false) {
-                    tray::hide_main_window(window.app_handle());
-                }
+            tauri::WindowEvent::Resized(_)
+                if tray::minimize_to_tray_enabled() && window.is_minimized().unwrap_or(false) =>
+            {
+                tray::hide_main_window(window.app_handle());
             }
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             analyze,
             log_frontend,
+            get_recent_logs,
+            fetch_release_notes,
             download_track,
             download_batch,
             cancel_download,

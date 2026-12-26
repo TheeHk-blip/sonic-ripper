@@ -11,6 +11,8 @@ import {
 } from 'lucide-react';
 import { FixTagsResult } from '../types';
 import { fixArtistFolder, pickFolder } from '../lib/api';
+import { friendlyError } from '../lib/errors';
+import ProgressBar from './ui/ProgressBar';
 
 interface TagFixerViewProps {
   initialFolder?: string;
@@ -38,20 +40,23 @@ export default function TagFixerView({ initialFolder, initialArtist }: TagFixerV
   const [error, setError] = useState<string | null>(null);
   const [prevTarget, setPrevTarget] = useState({ initialFolder, initialArtist });
 
-  if (prevTarget.initialFolder !== initialFolder || prevTarget.initialArtist !== initialArtist) {
+  if (
+    !isRunning &&
+    (prevTarget.initialFolder !== initialFolder || prevTarget.initialArtist !== initialArtist)
+  ) {
     setPrevTarget({ initialFolder, initialArtist });
-    if (!isRunning) {
-      if (initialFolder !== undefined) setFolder(initialFolder);
-      if (initialArtist !== undefined) setArtistName(initialArtist);
-    }
+    if (initialFolder !== undefined) setFolder(initialFolder);
+    if (initialArtist !== undefined) setArtistName(initialArtist);
   }
 
   useEffect(() => {
+    let active = true;
     const unlistenPromise = listen<TagFixProgressPayload>('tag-fix-progress', event => {
-      setProgress(event.payload);
+      if (active) setProgress(event.payload);
     }).catch(() => undefined);
 
     return () => {
+      active = false;
       unlistenPromise.then(unlisten => unlisten?.());
     };
   }, []);
@@ -85,7 +90,8 @@ export default function TagFixerView({ initialFolder, initialArtist }: TagFixerV
       });
       setResult(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      console.error('[TagFixerView] failed to fix artist folder:', err);
+      setError(friendlyError(err, { preserveUnknown: true }));
     } finally {
       setIsRunning(false);
     }
@@ -242,12 +248,13 @@ export default function TagFixerView({ initialFolder, initialArtist }: TagFixerV
             {progress.total > 0 && <span>{progressPercent}%</span>}
           </div>
           {progress.total > 0 && (
-            <div className="w-full h-1.5 bg-charcoal rounded-sm overflow-hidden">
-              <div
-                className="h-full bg-gold transition-all duration-200"
-                style={{ width: `${progressPercent}%` }}
-              />
-            </div>
+            <ProgressBar
+              value={progressPercent}
+              heightClassName="h-1.5"
+              trackClassName="bg-charcoal rounded-sm"
+              fillClassName="bg-gold"
+              transitionClassName="transition-transform duration-200"
+            />
           )}
         </div>
       )}

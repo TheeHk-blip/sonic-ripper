@@ -180,6 +180,50 @@ pub async fn analyze_with_hints_exclusions_and_credits(
     })
 }
 
+/// Resolve scraped playlist items on YouTube concurrently and send each
+/// confirmed [`crate::models::Track`] into `tx` as soon as it finishes,
+/// emitting `analyze-progress` events along the way.
+pub async fn resolve_scraped_playlist_stream(
+    app: HostRef,
+    tracks: Vec<crate::models::ScrapedTrackItem>,
+    tx: tokio::sync::mpsc::Sender<crate::models::Track>,
+) {
+    let total = tracks.len() as u32;
+    const ANALYZE_CONCURRENCY: usize = 5;
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(ANALYZE_CONCURRENCY));
+    let completed = Arc::new(std::sync::atomic::AtomicU32::new(0));
+
+    let mut handles = Vec::with_capacity(tracks.len());
+    for (i, item) in tracks.into_iter().enumerate() {
+        let sem = semaphore.clone();
+        let app = app.clone();
+        let completed = completed.clone();
+        let tx = tx.clone();
+        let id = gen_id();
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await.expect("semaphore closed");
+            if tx.is_closed() {
+                return;
+            }
+            let track = youtube::enrich_track(&app, &item, id, (i as u32) + 1, total).await;
+            let done = completed.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            emit(
+                &app,
+                "analyze-progress",
+                AnalyzeProgress {
+                    completed: done,
+                    total,
+                },
+            );
+            let _ = tx.send(track).await;
+        }));
+    }
+    drop(tx);
+    for handle in handles {
+        let _ = handle.await;
+    }
+}
+
 fn gen_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};

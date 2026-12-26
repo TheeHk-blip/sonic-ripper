@@ -43,17 +43,14 @@ static SETTINGS_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::M
 // already receive every setting on the command line, so keeping them here
 // avoids creating and rewriting a private settings.json for every download.
 static MEMORY_SETTINGS: Lazy<Mutex<Option<AppSettings>>> = Lazy::new(|| Mutex::new(None));
+static SETTINGS_CACHE: Lazy<Mutex<Option<(PathBuf, AppSettings)>>> = Lazy::new(|| Mutex::new(None));
 
 pub fn use_in_memory_settings(settings: AppSettings) {
-    *MEMORY_SETTINGS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(settings);
+    *MEMORY_SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(settings);
 }
 
 pub fn clear_in_memory_settings() {
-    *MEMORY_SETTINGS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = None;
+    *MEMORY_SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn in_memory_mode() -> bool {
@@ -76,16 +73,27 @@ pub async fn load_settings(app: &HostRef) -> AppResult<AppSettings> {
         return Ok(settings);
     }
     let path = settings_path(app)?;
-    match fs::read_to_string(&path).await {
+    if let Some((cached_path, cached)) = SETTINGS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        if cached_path == &path {
+            return Ok(cached.clone());
+        }
+    }
+    let loaded = match fs::read_to_string(&path).await {
         Ok(raw) => serde_json::from_str(&raw).map_err(|e| {
             AppError::Other(format!(
                 "settings.json is unreadable ({e}). Move or delete {} to reset it.",
                 path.display()
             ))
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AppSettings::default()),
-        Err(e) => Err(AppError::from(e)),
-    }
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => AppSettings::default(),
+        Err(e) => return Err(AppError::from(e)),
+    };
+    *SETTINGS_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((path, loaded.clone()));
+    Ok(loaded)
 }
 
 async fn save_settings(app: &HostRef, settings: &AppSettings) -> AppResult<()> {
@@ -124,11 +132,12 @@ async fn update_settings(
     change(&mut settings);
     if settings != before {
         if in_memory_mode() {
-            *MEMORY_SETTINGS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(settings.clone());
+            *MEMORY_SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(settings.clone());
         } else {
             save_settings(app, &settings).await?;
+            let path = settings_path(app)?;
+            *SETTINGS_CACHE.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((path, settings.clone()));
         }
     }
     Ok(settings)
@@ -197,10 +206,7 @@ pub fn normalize_ytdlp_clients(raw: &str) -> Result<Option<String>, String> {
     })
 }
 
-pub async fn resolve_ytdlp_clients(
-    app: &HostRef,
-    override_value: Option<&str>,
-) -> Option<String> {
+pub async fn resolve_ytdlp_clients(app: &HostRef, override_value: Option<&str>) -> Option<String> {
     if let Some(v) = override_value.map(str::trim).filter(|v| !v.is_empty()) {
         return Some(v.to_string());
     }
@@ -240,10 +246,7 @@ pub async fn set_ytdlp_clients(app: HostRef, clients: Option<String>) -> AppResu
     update_settings(&app, |s| s.ytdlp_clients = normalized).await
 }
 
-pub async fn set_speed_limit_kbps(
-    app: HostRef,
-    limit_kbps: Option<u64>,
-) -> AppResult<AppSettings> {
+pub async fn set_speed_limit_kbps(app: HostRef, limit_kbps: Option<u64>) -> AppResult<AppSettings> {
     let normalized = network::normalize_speed_limit_kbps(limit_kbps);
     let settings = update_settings(&app, |s| s.speed_limit_kbps = normalized).await?;
     network::set_speed_limit_kbps(settings.speed_limit_kbps);
@@ -267,10 +270,7 @@ pub async fn set_tray_behavior(
     .await
 }
 
-pub async fn set_youtube_cookies(
-    app: HostRef,
-    cookies: Option<String>,
-) -> AppResult<AppSettings> {
+pub async fn set_youtube_cookies(app: HostRef, cookies: Option<String>) -> AppResult<AppSettings> {
     let Some(cookies) = cookies else {
         return load_settings(&app).await;
     };
@@ -389,7 +389,9 @@ mod tests {
         let original = r#"{"downloadConcurrency":3}"#;
         std_fs::write(&path, original).unwrap();
 
-        let same = set_download_concurrency(app.clone(), Some(3)).await.unwrap();
+        let same = set_download_concurrency(app.clone(), Some(3))
+            .await
+            .unwrap();
         assert_eq!(same.download_concurrency, Some(3));
         assert_eq!(std_fs::read_to_string(&path).unwrap(), original);
         assert!(!path.with_extension("json.tmp").exists());
@@ -402,11 +404,25 @@ mod tests {
             ytdlp_clients: Some("web_music".to_string()),
             ..AppSettings::default()
         });
-        assert_eq!(load_settings(&memory_app).await.unwrap().download_concurrency, Some(2));
+        assert_eq!(
+            load_settings(&memory_app)
+                .await
+                .unwrap()
+                .download_concurrency,
+            Some(2)
+        );
 
-        let changed = set_download_concurrency(memory_app.clone(), Some(7)).await.unwrap();
+        let changed = set_download_concurrency(memory_app.clone(), Some(7))
+            .await
+            .unwrap();
         assert_eq!(changed.download_concurrency, Some(7));
-        assert_eq!(load_settings(&memory_app).await.unwrap().download_concurrency, Some(7));
+        assert_eq!(
+            load_settings(&memory_app)
+                .await
+                .unwrap()
+                .download_concurrency,
+            Some(7)
+        );
         assert!(!settings_path(&memory_app).unwrap().exists());
     }
 

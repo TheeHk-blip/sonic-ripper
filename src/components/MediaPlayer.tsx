@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from 'react';
+import { memo, useState, useRef, useEffect } from 'react';
 import { motion } from 'motion/react';
 import { X, Tv, ChevronUp, ChevronDown } from 'lucide-react';
 import { Track } from '../types';
@@ -160,10 +160,8 @@ function YouTubeEmbedFrame({
   );
 }
 
-export default function MediaPlayer({ track, onClose }: MediaPlayerProps) {
+function MediaPlayer({ track, onClose }: MediaPlayerProps) {
   const [isVideoExpanded, setIsVideoExpanded] = useState(true);
-
-  const audioRef = useRef<HTMLAudioElement | null>(null);
 
   const isYouTube =
     !!track?.previewUrl &&
@@ -176,14 +174,6 @@ export default function MediaPlayer({ track, onClose }: MediaPlayerProps) {
       ? `${workerBaseUrl.replace(/\/+$/, '')}/embed?v=${youtubeVideoId}`
       : null;
 
-  const handleClose = () => {
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current.src = '';
-    }
-    onClose();
-  };
-
   if (!track) return null;
 
   return (
@@ -192,11 +182,11 @@ export default function MediaPlayer({ track, onClose }: MediaPlayerProps) {
       animate={{ y: 0, opacity: 1 }}
       exit={{ y: 100, opacity: 0 }}
       transition={{ type: 'spring', damping: 25, stiffness: 120 }}
-      className={`${isVideoExpanded ? '' : 'mt-60'} fixed bottom-0 left-0 right-0 z-10 backdrop-blur-md shadow-xl`}
+      className="fixed bottom-0 left-0 right-0 z-10 bg-charcoal/95 shadow-xl"
     >
       <div className="flex flex-col w-full h-full gap-4 p-8">
         {/* Video frame (YouTube only) */}
-        {isYouTube && workerEmbedSrc && import.meta.env.VITE_EMBED_WORKER_URL && (
+        {workerEmbedSrc && (
           <motion.div
             initial={false}
             animate={{
@@ -242,9 +232,9 @@ export default function MediaPlayer({ track, onClose }: MediaPlayerProps) {
 
           {/* Right: mode + close */}
           <div className="flex items-center justify-end gap-5">
-            {isYouTube && <Tv className="size-5 text-olive" />}
+            {workerEmbedSrc && <Tv className="size-5 text-olive" />}
 
-            {isYouTube && (
+            {workerEmbedSrc && (
               <button
                 type="button"
                 onClick={() => setIsVideoExpanded(!isVideoExpanded)}
@@ -260,7 +250,7 @@ export default function MediaPlayer({ track, onClose }: MediaPlayerProps) {
 
             <button
               type="button"
-              onClick={handleClose}
+              onClick={onClose}
               className="p-1 rounded-none hover:bg-white/10 hover:text-brand transition-all border border-transparent hover:border-white/10 cursor-pointer"
               title="Close Preview"
             >
@@ -272,3 +262,5 @@ export default function MediaPlayer({ track, onClose }: MediaPlayerProps) {
     </motion.div>
   );
 }
+
+export default memo(MediaPlayer);

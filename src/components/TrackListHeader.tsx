@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { ListMusic } from 'lucide-react';
 
 interface TrackListHeaderProps {
@@ -5,7 +6,7 @@ interface TrackListHeaderProps {
   playlistName?: string;
 }
 
-export default function TrackListHeader({ trackCount, playlistName }: TrackListHeaderProps) {
+function TrackListHeader({ trackCount, playlistName }: TrackListHeaderProps) {
   return (
     <div className="flex flex-col px-5">
       <div className="flex flex-row gap-2.5 mb-2 items-center">
@@ -26,3 +27,5 @@ export default function TrackListHeader({ trackCount, playlistName }: TrackListH
     </div>
   );
 }
+
+export default memo(TrackListHeader);
