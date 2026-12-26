@@ -1,283 +1,116 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { listen } from '@tauri-apps/api/event';
+import { memo, useState } from 'react';
 import {
-  Search,
-  RefreshCw,
-  FolderOpen,
-  Download,
-  Wrench,
-  CheckSquare,
-  Square,
   AlertTriangle,
-  Sliders,
-  X,
   Disc3,
+  Download,
+  FolderOpen,
   Music,
+  RefreshCw,
+  Search,
+  Sliders,
+  Wrench,
+  X,
 } from 'lucide-react';
-import {
-  CatalogDiscoverResult,
-  CatalogDownloadResult,
-  CatalogItem,
-  DownloadSettings,
-} from '../types';
-import {
-  cancelArtistCatalog,
-  discoverArtistCatalog,
-  downloadArtistCatalog,
-  pickFolder,
-} from '../lib/api';
+import type { CatalogItem, Track } from '../types';
+import { useAppSettings } from '../context/AppSettingsContext';
+import { useCatalog } from '../hooks/useCatalog';
+import { useVirtualizer } from '../lib/useVirtualizer';
 import SettingsPanel from './SettingsPanel';
+import ProgressBar from './ui/ProgressBar';
+import CatalogAlbumRow from './catalog/CatalogAlbumRow';
+import CatalogSingleRow from './catalog/CatalogSingleRow';
 
 interface CatalogViewProps {
-  settings: DownloadSettings;
-  onSettingsChange: (next: DownloadSettings) => void;
   onOpenTagFixer: (folder: string, artistName?: string) => void;
+  onPlayTrack: (track: Track) => void;
+  activeTrackId?: string | null;
 }
 
-interface CatalogProgressPayload {
-  phase: string;
-  completed: number;
-  total: number;
-  currentKey?: string | null;
-  currentTitle: string;
-  itemKind?: string | null;
-  itemStatus?: string | null;
-  message: string;
+function albumOwnsTrack(
+  item: CatalogItem,
+  resolvedVideoId: string | undefined,
+  activeTrackId: string | null | undefined
+): boolean {
+  if (!activeTrackId) return false;
+  if (item.videoId === activeTrackId || resolvedVideoId === activeTrackId) return true;
+  return Boolean(item.tracks?.some(t => t.videoId === activeTrackId));
 }
 
-function statusBadgeClass(status: string): string {
-  switch (status) {
-    case 'downloaded':
-    case 'on_disk':
-      return 'bg-olive/50 text-gold border border-olive';
-    case 'album_track':
-      return 'bg-charcoal text-cream/70 border border-olive/40';
-    case 'failed':
-    case 'unresolved':
-      return 'bg-rust/30 text-cream border border-rust';
-    case 'downloading':
-      return 'bg-gold/25 text-gold border border-gold';
-    default:
-      return 'bg-charcoal/80 text-cream/80 border border-cream/20';
-  }
-}
-
-function formatStatusLabel(status: string): string {
-  switch (status) {
-    case 'on_disk':
-      return 'On Disk';
-    case 'downloaded':
-      return 'Downloaded';
-    case 'album_track':
-      return 'In Album';
-    case 'failed':
-      return 'Failed';
-    case 'unresolved':
-      return 'Unresolved';
-    case 'downloading':
-      return 'Downloading';
-    case 'cancelled':
-      return 'Cancelled';
-    default:
-      return 'Pending';
-  }
-}
-
-export default function CatalogView({
-  settings,
-  onSettingsChange,
-  onOpenTagFixer,
-}: CatalogViewProps) {
-  const [artist, setArtist] = useState('');
-  const [ytmChannel, setYtmChannel] = useState('');
-  const [artistFolder, setArtistFolder] = useState('');
-  const [refreshIndex, setRefreshIndex] = useState(false);
-  const [showDubsReissues, setShowDubsReissues] = useState(false);
+function CatalogView({ onOpenTagFixer, onPlayTrack, activeTrackId }: CatalogViewProps) {
+  const { settings } = useAppSettings();
   const [showSettingsDrawer, setShowSettingsDrawer] = useState(false);
-  const [filterText, setFilterText] = useState('');
 
-  const [isDiscovering, setIsDiscovering] = useState(false);
-  const [isDownloading, setIsDownloading] = useState(false);
-  const [isCancelling, setIsCancelling] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [progress, setProgress] = useState<CatalogProgressPayload | null>(null);
+  const {
+    artist,
+    setArtist,
+    ytmChannel,
+    setYtmChannel,
+    artistFolder,
+    setArtistFolder,
+    refreshIndex,
+    setRefreshIndex,
+    showDubsReissues,
+    setShowDubsReissues,
+    explicitPreference,
+    setExplicitPreference,
+    filterText,
+    setFilterText,
+    isDiscovering,
+    isDownloading,
+    isCancelling,
+    error,
+    setError,
+    progress,
+    progressPercent,
+    catalog,
+    catalogArtist,
+    selectedAlbums,
+    selectedSingles,
+    expandedAlbums,
+    lastResult,
+    resolvedVideoIds,
+    resolvingPreviewKey,
+    visibleAlbums,
+    visibleSingles,
+    getAlbumKey,
+    totalSelected,
+    handlePickFolder,
+    handleDiscover,
+    playVideoPreview,
+    handlePreviewItem,
+    toggleItem,
+    toggleExpandAlbum,
+    selectRecommended,
+    selectMissing,
+    clearSelection,
+    handleDownloadSelected,
+    handleCancel,
+  } = useCatalog(onPlayTrack);
 
-  const [catalog, setCatalog] = useState<CatalogDiscoverResult | null>(null);
-  const [selectedAlbums, setSelectedAlbums] = useState<Set<string>>(new Set());
-  const [selectedSingles, setSelectedSingles] = useState<Set<string>>(new Set());
-  const [lastResult, setLastResult] = useState<CatalogDownloadResult | null>(null);
+  const {
+    containerRef: albumsContainerRef,
+    virtualItems: albumVirtualItems,
+    paddingTop: albumsPaddingTop,
+    paddingBottom: albumsPaddingBottom,
+    measureElement: measureAlbumElement,
+  } = useVirtualizer({
+    count: visibleAlbums.length,
+    itemHeight: 58,
+    overscan: 6,
+    getItemKey: getAlbumKey,
+  });
 
-  useEffect(() => {
-    const unlistenPromise = listen<CatalogProgressPayload>('catalog-progress', event => {
-      setProgress(event.payload);
-    }).catch(() => undefined);
-
-    return () => {
-      unlistenPromise.then(unlisten => unlisten?.());
-    };
-  }, []);
-
-  const handlePickFolder = async () => {
-    const picked = await pickFolder();
-    if (picked) {
-      setArtistFolder(picked);
-      if (catalog) {
-        setCatalog({ ...catalog, artistFolder: picked });
-      }
-    }
-  };
-
-  const handleDiscover = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!artist.trim()) {
-      setError('Enter an artist name first.');
-      return;
-    }
-    setIsDiscovering(true);
-    setError(null);
-    setLastResult(null);
-    setProgress(null);
-
-    try {
-      const res = await discoverArtistCatalog({
-        artist: artist.trim(),
-        ytmChannel: ytmChannel.trim() || undefined,
-        artistFolder: artistFolder.trim() || undefined,
-        refreshIndex,
-      });
-      setCatalog(res);
-      setArtistFolder(res.artistFolder);
-      setSelectedAlbums(new Set(res.albums.filter(a => a.recommended).map(a => a.key)));
-      setSelectedSingles(new Set(res.singles.filter(s => s.recommended).map(s => s.key)));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setIsDiscovering(false);
-    }
-  };
-
-  const visibleAlbums = useMemo(() => {
-    if (!catalog) return [];
-    const q = filterText.trim().toLowerCase();
-    return catalog.albums.filter(item => {
-      if (!showDubsReissues && item.isDubOrReissue && !selectedAlbums.has(item.key)) {
-        return false;
-      }
-      if (q && !item.title.toLowerCase().includes(q) && !item.year.includes(q)) {
-        return false;
-      }
-      return true;
-    });
-  }, [catalog, showDubsReissues, filterText, selectedAlbums]);
-
-  const visibleSingles = useMemo(() => {
-    if (!catalog) return [];
-    const q = filterText.trim().toLowerCase();
-    return catalog.singles.filter(item => {
-      if (!showDubsReissues && item.isDubOrReissue && !selectedSingles.has(item.key)) {
-        return false;
-      }
-      if (q && !item.title.toLowerCase().includes(q) && !item.year.includes(q)) {
-        return false;
-      }
-      return true;
-    });
-  }, [catalog, showDubsReissues, filterText, selectedSingles]);
-
-  const toggleItem = (kind: 'album' | 'single', key: string) => {
-    if (kind === 'album') {
-      setSelectedAlbums(prev => {
-        const next = new Set(prev);
-        if (next.has(key)) next.delete(key);
-        else next.add(key);
-        return next;
-      });
-    } else {
-      setSelectedSingles(prev => {
-        const next = new Set(prev);
-        if (next.has(key)) next.delete(key);
-        else next.add(key);
-        return next;
-      });
-    }
-  };
-
-  const selectRecommended = () => {
-    if (!catalog) return;
-    setSelectedAlbums(new Set(catalog.albums.filter(a => a.recommended).map(a => a.key)));
-    setSelectedSingles(new Set(catalog.singles.filter(s => s.recommended).map(s => s.key)));
-  };
-
-  const selectMissing = () => {
-    if (!catalog) return;
-    const missing = (item: CatalogItem) =>
-      ['pending', 'failed', 'unresolved', 'cancelled'].includes(item.status);
-    setSelectedAlbums(new Set(catalog.albums.filter(missing).map(a => a.key)));
-    setSelectedSingles(new Set(catalog.singles.filter(missing).map(s => s.key)));
-  };
-
-  const clearSelection = () => {
-    setSelectedAlbums(new Set());
-    setSelectedSingles(new Set());
-  };
-
-  const totalSelected = selectedAlbums.size + selectedSingles.size;
-
-  const handleDownloadSelected = async () => {
-    if (!catalog || totalSelected === 0) return;
-    setIsDownloading(true);
-    setIsCancelling(false);
-    setError(null);
-    setLastResult(null);
-
-    try {
-      const result = await downloadArtistCatalog({
-        artist: catalog.artist,
-        displayArtist: catalog.displayArtist,
-        artistFolder: artistFolder.trim() || catalog.artistFolder,
-        selectedAlbumKeys: Array.from(selectedAlbums),
-        selectedSingleKeys: Array.from(selectedSingles),
-        format: settings.format,
-        bitrate: settings.bitrate,
-        sampleRate: settings.sampleRate,
-        videoQuality: settings.videoQuality,
-        embedId3Tags: settings.embedId3Tags !== false,
-        concurrency: settings.concurrency,
-        autoFixYear: true,
-      });
-      setLastResult(result);
-
-      // Refresh discovery state cleanly after download finishes so status pills reflect disk
-      const refreshed = await discoverArtistCatalog({
-        artist: catalog.artist,
-        ytmChannel: ytmChannel.trim() || undefined,
-        artistFolder: artistFolder.trim() || catalog.artistFolder,
-        refreshIndex: false,
-      });
-      setCatalog(refreshed);
-      setSelectedAlbums(new Set(refreshed.albums.filter(a => a.recommended).map(a => a.key)));
-      setSelectedSingles(new Set(refreshed.singles.filter(s => s.recommended).map(s => s.key)));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setIsDownloading(false);
-      setIsCancelling(false);
-    }
-  };
-
-  const handleCancel = async () => {
-    setIsCancelling(true);
-    try {
-      await cancelArtistCatalog();
-    } catch {
-      setIsCancelling(false);
-    }
-  };
-
-  const progressPercent =
-    progress && progress.total > 0
-      ? Math.min(100, Math.round((progress.completed / progress.total) * 100))
-      : 0;
+  const {
+    containerRef: singlesContainerRef,
+    virtualItems: singleVirtualItems,
+    paddingTop: singlesPaddingTop,
+    paddingBottom: singlesPaddingBottom,
+  } = useVirtualizer({
+    count: visibleSingles.length,
+    itemHeight: 58,
+    overscan: 6,
+    fixedHeight: true,
+  });
 
   return (
     <div className="h-full overflow-y-auto p-4 md:p-5 space-y-4">
@@ -285,7 +118,7 @@ export default function CatalogView({
         <div>
           <span className="uppercase font-display text-rust font-bold block">Artist Catalog</span>
           <p className="text-xs text-cream/70 mt-0.5">
-            Discover YouTube Music releases & Wikipedia discographies, skip duplicates, and save
+            Discover YouTube Music releases &amp; Wikipedia discographies, skip duplicates, and save
             organized into artist folders.
           </p>
         </div>
@@ -313,7 +146,7 @@ export default function CatalogView({
         <div className="border border-olive rounded-sm bg-brown/40 max-h-80 overflow-y-auto">
           <div className="flex justify-between items-center px-4 pt-3">
             <span className="text-xs uppercase tracking-widest text-gold">
-              Format, Folder & YouTube Cookies
+              Format, Folder &amp; YouTube Cookies
             </span>
             <button
               type="button"
@@ -323,7 +156,7 @@ export default function CatalogView({
               <X className="size-4" />
             </button>
           </div>
-          <SettingsPanel settings={settings} onChange={onSettingsChange} />
+          <SettingsPanel />
         </div>
       )}
 
@@ -340,7 +173,7 @@ export default function CatalogView({
                 setArtist(e.target.value);
                 setError(null);
               }}
-              placeholder="Artist name ..."
+              placeholder="Artist name, @handle, or UC... channel"
               className="flex-1 py-2 px-3 bg-transparent outline-none text-sm"
               disabled={isDiscovering || isDownloading}
             />
@@ -387,16 +220,42 @@ export default function CatalogView({
             />
           </div>
 
-          <label className="flex items-center gap-2 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={refreshIndex}
-              onChange={e => setRefreshIndex(e.target.checked)}
-              disabled={isDiscovering || isDownloading}
-              className="accent-gold"
-            />
-            <span>Force Refresh YTM Index</span>
-          </label>
+          <div className="flex flex-wrap items-center gap-4">
+            <label className="flex items-center gap-1.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={explicitPreference === 'skipExplicit'}
+                onChange={e =>
+                  void setExplicitPreference(e.target.checked ? 'skipExplicit' : 'keepAll')
+                }
+                disabled={isDiscovering || isDownloading}
+                className="accent-gold"
+              />
+              <span>Skip Explicit Duplicates</span>
+            </label>
+            <label className="flex items-center gap-1.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={explicitPreference === 'skipClean'}
+                onChange={e =>
+                  void setExplicitPreference(e.target.checked ? 'skipClean' : 'keepAll')
+                }
+                disabled={isDiscovering || isDownloading}
+                className="accent-gold"
+              />
+              <span>Skip Clean / Radio Edit Duplicates</span>
+            </label>
+            <label className="flex items-center gap-1.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={refreshIndex}
+                onChange={e => setRefreshIndex(e.target.checked)}
+                disabled={isDiscovering || isDownloading}
+                className="accent-gold"
+              />
+              <span>Force Refresh YTM Index</span>
+            </label>
+          </div>
         </div>
       </form>
 
@@ -429,12 +288,13 @@ export default function CatalogView({
             </div>
           </div>
           {progress.total > 0 && (
-            <div className="w-full h-1.5 bg-charcoal rounded-sm overflow-hidden">
-              <div
-                className="h-full bg-gold transition-all duration-200"
-                style={{ width: `${progressPercent}%` }}
-              />
-            </div>
+            <ProgressBar
+              value={progressPercent}
+              heightClassName="h-1.5"
+              trackClassName="bg-charcoal rounded-sm"
+              fillClassName="bg-gold"
+              transitionClassName="transition-transform duration-200"
+            />
           )}
         </div>
       )}
@@ -541,7 +401,7 @@ export default function CatalogView({
                     onChange={e => setShowDubsReissues(e.target.checked)}
                     className="accent-gold"
                   />
-                  <span>Show Dubs & Reissues</span>
+                  <span>Show Dubs &amp; Reissues</span>
                 </label>
               </div>
 
@@ -556,70 +416,44 @@ export default function CatalogView({
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-            {/* Albums & EPs */}
             <div className="border border-olive/50 rounded-sm bg-charcoal/50 flex flex-col max-h-96">
               <div className="px-3 py-2 border-b border-olive/40 flex items-center justify-between text-xs uppercase tracking-wider text-gold font-semibold">
                 <span className="flex items-center gap-1.5">
                   <Disc3 className="size-3.5" />
-                  Albums & EPs ({visibleAlbums.length})
+                  Albums &amp; EPs ({visibleAlbums.length})
                 </span>
                 <span className="text-cream/60">{selectedAlbums.size} selected</span>
               </div>
-              <div className="overflow-y-auto divide-y divide-olive/20">
-                {visibleAlbums.map(item => {
-                  const checked = selectedAlbums.has(item.key);
-                  return (
-                    <button
-                      key={item.key}
-                      type="button"
-                      onClick={() => toggleItem('album', item.key)}
-                      className={`w-full text-left px-3 py-2 flex items-start gap-2.5 hover:bg-olive/20 cursor-pointer transition-colors ${
-                        checked ? 'bg-olive/15' : ''
-                      }`}
-                    >
-                      {checked ? (
-                        <CheckSquare className="size-4 text-gold shrink-0 mt-0.5" />
-                      ) : (
-                        <Square className="size-4 text-cream/40 shrink-0 mt-0.5" />
-                      )}
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          {item.year && (
-                            <span className="text-[11px] font-mono text-gold/90">{item.year}</span>
-                          )}
-                          <span className="text-xs font-medium truncate">{item.title}</span>
-                          {item.kind === 'ep' && (
-                            <span className="text-[10px] px-1 rounded bg-brown border border-olive/50">
-                              EP
-                            </span>
-                          )}
-                          {item.explicit && (
-                            <span className="text-[10px] px-1 rounded bg-charcoal border border-cream/30">
-                              E
-                            </span>
-                          )}
-                          {item.wikiMatched && (
-                            <span className="text-[10px] px-1 rounded bg-olive/30 text-gold">
-                              Wiki
-                            </span>
-                          )}
-                        </div>
-                        {item.diskLocation && (
-                          <p className="text-[10px] text-cream/55 truncate mt-0.5">
-                            {item.diskLocation}
-                          </p>
-                        )}
-                      </div>
-                      <span
-                        className={`text-[10px] px-1.5 py-0.5 rounded-sm shrink-0 ${statusBadgeClass(
-                          item.status
-                        )}`}
-                      >
-                        {formatStatusLabel(item.status)}
-                      </span>
-                    </button>
-                  );
-                })}
+              <div className="overflow-y-auto">
+                <div ref={albumsContainerRef} className="divide-y divide-olive/20">
+                  <div style={{ height: albumsPaddingTop, flexShrink: 0 }} />
+                  {albumVirtualItems.map(index => {
+                    const item = visibleAlbums[index];
+                    if (!item) return null;
+                    const resolvedVid = resolvedVideoIds[item.key];
+                    return (
+                      <CatalogAlbumRow
+                        key={item.key}
+                        item={item}
+                        index={index}
+                        checked={selectedAlbums.has(item.key)}
+                        expanded={expandedAlbums.has(item.key)}
+                        resolvedVideoId={resolvedVid}
+                        isResolving={resolvingPreviewKey === item.key}
+                        activeTrackId={
+                          albumOwnsTrack(item, resolvedVid, activeTrackId) ? activeTrackId : null
+                        }
+                        catalogArtist={catalogArtist}
+                        measureElement={measureAlbumElement}
+                        onToggleSelect={toggleItem}
+                        onToggleExpand={toggleExpandAlbum}
+                        onPreviewItem={handlePreviewItem}
+                        onPlayVideo={playVideoPreview}
+                      />
+                    );
+                  })}
+                  <div style={{ height: albumsPaddingBottom, flexShrink: 0 }} />
+                </div>
                 {visibleAlbums.length === 0 && (
                   <p className="p-4 text-xs text-cream/50 text-center">
                     No matching albums or EPs.
@@ -628,7 +462,6 @@ export default function CatalogView({
               </div>
             </div>
 
-            {/* Singles */}
             <div className="border border-olive/50 rounded-sm bg-charcoal/50 flex flex-col max-h-96">
               <div className="px-3 py-2 border-b border-olive/40 flex items-center justify-between text-xs uppercase tracking-wider text-gold font-semibold">
                 <span className="flex items-center gap-1.5">
@@ -637,56 +470,29 @@ export default function CatalogView({
                 </span>
                 <span className="text-cream/60">{selectedSingles.size} selected</span>
               </div>
-              <div className="overflow-y-auto divide-y divide-olive/20">
-                {visibleSingles.map(item => {
-                  const checked = selectedSingles.has(item.key);
-                  return (
-                    <button
-                      key={item.key}
-                      type="button"
-                      onClick={() => toggleItem('single', item.key)}
-                      className={`w-full text-left px-3 py-2 flex items-start gap-2.5 hover:bg-olive/20 cursor-pointer transition-colors ${
-                        checked ? 'bg-olive/15' : ''
-                      }`}
-                    >
-                      {checked ? (
-                        <CheckSquare className="size-4 text-gold shrink-0 mt-0.5" />
-                      ) : (
-                        <Square className="size-4 text-cream/40 shrink-0 mt-0.5" />
-                      )}
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          {item.year && (
-                            <span className="text-[11px] font-mono text-gold/90">{item.year}</span>
-                          )}
-                          <span className="text-xs font-medium truncate">{item.title}</span>
-                          {item.explicit && (
-                            <span className="text-[10px] px-1 rounded bg-charcoal border border-cream/30">
-                              E
-                            </span>
-                          )}
-                          {item.wikiMatched && (
-                            <span className="text-[10px] px-1 rounded bg-olive/30 text-gold">
-                              Wiki
-                            </span>
-                          )}
-                        </div>
-                        {item.diskLocation && (
-                          <p className="text-[10px] text-cream/55 truncate mt-0.5">
-                            {item.diskLocation}
-                          </p>
-                        )}
-                      </div>
-                      <span
-                        className={`text-[10px] px-1.5 py-0.5 rounded-sm shrink-0 ${statusBadgeClass(
-                          item.status
-                        )}`}
-                      >
-                        {formatStatusLabel(item.status)}
-                      </span>
-                    </button>
-                  );
-                })}
+              <div className="overflow-y-auto">
+                <div ref={singlesContainerRef} className="divide-y divide-olive/20">
+                  <div style={{ height: singlesPaddingTop, flexShrink: 0 }} />
+                  {singleVirtualItems.map(index => {
+                    const item = visibleSingles[index];
+                    if (!item) return null;
+                    const resolvedVid = resolvedVideoIds[item.key];
+                    const singleVid = item.videoId ?? resolvedVid ?? null;
+                    return (
+                      <CatalogSingleRow
+                        key={item.key}
+                        item={item}
+                        checked={selectedSingles.has(item.key)}
+                        resolvedVideoId={resolvedVid}
+                        isResolving={resolvingPreviewKey === item.key}
+                        isPlaying={Boolean(singleVid && activeTrackId === singleVid)}
+                        onToggleSelect={toggleItem}
+                        onPreviewItem={handlePreviewItem}
+                      />
+                    );
+                  })}
+                  <div style={{ height: singlesPaddingBottom, flexShrink: 0 }} />
+                </div>
                 {visibleSingles.length === 0 && (
                   <p className="p-4 text-xs text-cream/50 text-center">No matching singles.</p>
                 )}
@@ -698,3 +504,5 @@ export default function CatalogView({
     </div>
   );
 }
+
+export default memo(CatalogView);

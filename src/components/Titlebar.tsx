@@ -1,50 +1,24 @@
 import { useEffect, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { type UnlistenFn } from '@tauri-apps/api/event';
 import { getVersion } from '@tauri-apps/api/app';
 import { Minus, Square, Copy, X, AudioLines, ArrowDownToLine } from 'lucide-react';
 import { UpdateBanner } from './UpdateBanner';
-import { getSettings, hideToTray, type AppSettings } from '../lib/api';
+import { hideToTray } from '../lib/api';
+import { useAppSettings } from '../context/AppSettingsContext';
 
 const appWindow = getCurrentWindow();
 
 export default function TitleBar() {
   const [isMaximized, setIsMaximized] = useState(false);
   const [version, setVersion] = useState('');
-  const [minimizeToTray, setMinimizeToTray] = useState(false);
+  const { appSettings } = useAppSettings();
+  const minimizeToTray = Boolean(appSettings?.minimizeToTray);
 
   useEffect(() => {
     getVersion()
       .then(setVersion)
       .catch(() => {});
-  }, []);
-
-  useEffect(() => {
-    let active = true;
-    let unlisten: UnlistenFn | undefined;
-
-    getSettings()
-      .then(s => {
-        if (active) setMinimizeToTray(Boolean(s.minimizeToTray));
-      })
-      .catch(() => {});
-
-    listen<AppSettings>('settings-updated', event => {
-      if (active) setMinimizeToTray(Boolean(event.payload.minimizeToTray));
-    })
-      .then(fn => {
-        if (active) {
-          unlisten = fn;
-        } else {
-          fn();
-        }
-      })
-      .catch(() => {});
-
-    return () => {
-      active = false;
-      unlisten?.();
-    };
   }, []);
 
   useEffect(() => {
@@ -60,23 +34,27 @@ export default function TitleBar() {
       .catch(() => {});
 
     (async () => {
-      const fn = await appWindow.onResized(() => {
-        if (rafId !== null) return;
-        rafId = requestAnimationFrame(async () => {
-          rafId = null;
-          if (!active) return;
-          try {
-            const max = await appWindow.isMaximized();
-            if (active) setIsMaximized(max);
-          } catch {
-            // ignore
-          }
+      try {
+        const fn = await appWindow.onResized(() => {
+          if (rafId !== null) return;
+          rafId = requestAnimationFrame(async () => {
+            rafId = null;
+            if (!active) return;
+            try {
+              const max = await appWindow.isMaximized();
+              if (active) setIsMaximized(max);
+            } catch {
+              // ignore
+            }
+          });
         });
-      });
-      if (active) {
-        unlisten = fn;
-      } else {
-        fn();
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      } catch {
+        // ignore
       }
     })();
 
@@ -113,7 +91,7 @@ export default function TitleBar() {
       className="flex items-center justify-between h-15 px-2.5 py-2.5 bg-brown fixed w-full z-30"
     >
       <div className="flex flex-row items-center gap-2">
-        <AudioLines className="size-7 animate-pulse text-rust" />
+        <AudioLines className="size-7 text-rust" />
         <span className="pointer-events-none font-bold font-display text-lg tracking-wider">
           Sonic Ripper
         </span>

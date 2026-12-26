@@ -55,7 +55,8 @@ pub trait Host: Send + Sync + 'static {
     fn registry(&self) -> Arc<DownloadRegistry>;
 
     /// Run a bundled tool to completion and collect its output.
-    fn run_output(&self, name: &str, args: Vec<String>) -> BoxFuture<'_, io::Result<ProcessOutput>>;
+    fn run_output(&self, name: &str, args: Vec<String>)
+        -> BoxFuture<'_, io::Result<ProcessOutput>>;
 
     /// Start a bundled tool and stream its stdout/stderr/termination events.
     fn spawn_stream(&self, name: &str, args: Vec<String>) -> io::Result<SpawnedProcess>;

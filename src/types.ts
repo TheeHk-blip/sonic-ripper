@@ -22,11 +22,6 @@ export interface Track {
   error?: string;
 }
 
-export interface Playlist {
-  playlistName: string;
-  tracks: Track[];
-}
-
 export type AudioFormat = 'mp3' | 'flac' | 'm4a' | 'wav' | 'mp4' | 'opus';
 
 export type Bitrate = '128k' | '192k' | '256k' | '320k' | 'lossless';
@@ -39,14 +34,10 @@ export interface DownloadSettings {
   cookiesFromBrowser?: string;
   sampleRate?: '44100' | '48000';
   videoQuality?: '2160p' | '1440p' | '1080p' | '720p' | '480p' | '360p' | 'best';
-  saveInFolder?: boolean;
   skipMissingTracks?: boolean;
   namingPattern?: 'number_artist_title' | 'number_title' | 'artist_title' | 'title';
   embedId3Tags?: boolean;
   folderNamingPattern?: 'album_artist' | 'year_album' | 'album';
-  speedLimitKbps?: number | null;
-  closeToTray?: boolean;
-  minimizeToTray?: boolean;
 }
 
 export interface NetworkStatus {
@@ -78,6 +69,15 @@ export function getErrorCode(err: unknown): string | undefined {
   return undefined;
 }
 
+export type ExplicitPreference = 'keepAll' | 'skipExplicit' | 'skipClean';
+
+export interface CatalogTrackPreview {
+  title: string;
+  artist: string;
+  videoId?: string | null;
+  explicit?: boolean;
+}
+
 export interface CatalogItem {
   key: string;
   kind: 'album' | 'ep' | 'single' | string;
@@ -85,8 +85,10 @@ export interface CatalogItem {
   year: string;
   playlistId?: string | null;
   videoId?: string | null;
+  coverUrl?: string | null;
   explicit: boolean;
   trackCount: number;
+  tracks?: CatalogTrackPreview[];
   status: string;
   diskLocation?: string | null;
   wikiMatched: boolean;

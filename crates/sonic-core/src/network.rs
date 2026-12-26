@@ -71,6 +71,7 @@ impl NetworkTracker {
 struct TokenBucket {
     tokens: f64,
     last_refill: Instant,
+    epoch: u64,
 }
 
 impl TokenBucket {
@@ -78,15 +79,22 @@ impl TokenBucket {
         Self {
             tokens: 0.0,
             last_refill: Instant::now(),
+            epoch: 0,
         }
     }
 }
 
 static SPEED_LIMIT_KBPS: AtomicU64 = AtomicU64::new(0);
+static SPEED_LIMIT_EPOCH: AtomicU64 = AtomicU64::new(0);
 static TRANSFER_SEQ: AtomicU64 = AtomicU64::new(1);
 static TRACKER: Lazy<Mutex<NetworkTracker>> = Lazy::new(|| Mutex::new(NetworkTracker::default()));
 static HTTP_BUCKET: Lazy<tokio::sync::Mutex<TokenBucket>> =
     Lazy::new(|| tokio::sync::Mutex::new(TokenBucket::new()));
+static MONITOR_NOTIFY: Lazy<tokio::sync::Notify> = Lazy::new(tokio::sync::Notify::new);
+
+fn wake_monitor() {
+    MONITOR_NOTIFY.notify_one();
+}
 
 pub fn next_transfer_key(track_id: &str) -> String {
     let seq = TRANSFER_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -112,7 +120,12 @@ pub fn speed_limit_kbps() -> Option<u64> {
 
 pub fn set_speed_limit_kbps(limit_kbps: Option<u64>) -> Option<u64> {
     let normalized = normalize_speed_limit_kbps(limit_kbps);
-    SPEED_LIMIT_KBPS.store(normalized.unwrap_or(0), Ordering::Relaxed);
+    let next = normalized.unwrap_or(0);
+    let prev = SPEED_LIMIT_KBPS.swap(next, Ordering::Relaxed);
+    if prev != next {
+        SPEED_LIMIT_EPOCH.fetch_add(1, Ordering::Relaxed);
+    }
+    wake_monitor();
     normalized
 }
 
@@ -142,14 +155,17 @@ impl Drop for YtdlpTransferGuard {
 
 pub fn register_ytdlp_transfer(track_id: &str) -> YtdlpTransferGuard {
     let key = next_transfer_key(track_id);
-    let mut tracker = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
-    tracker.ytdlp_transfers.insert(
-        key.clone(),
-        ActiveTransfer {
-            bytes_per_sec: 0,
-            updated_at: Instant::now(),
-        },
-    );
+    {
+        let mut tracker = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.ytdlp_transfers.insert(
+            key.clone(),
+            ActiveTransfer {
+                bytes_per_sec: 0,
+                updated_at: Instant::now(),
+            },
+        );
+    }
+    wake_monitor();
     YtdlpTransferGuard { key }
 }
 
@@ -160,14 +176,17 @@ pub fn active_ytdlp_count() -> usize {
 }
 
 pub fn report_ytdlp_speed(key: &str, bytes_per_sec: u64) {
-    let mut tracker = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
-    tracker.ytdlp_transfers.insert(
-        key.to_string(),
-        ActiveTransfer {
-            bytes_per_sec,
-            updated_at: Instant::now(),
-        },
-    );
+    {
+        let mut tracker = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.ytdlp_transfers.insert(
+            key.to_string(),
+            ActiveTransfer {
+                bytes_per_sec,
+                updated_at: Instant::now(),
+            },
+        );
+    }
+    wake_monitor();
 }
 
 pub fn clear_ytdlp_speed(key: &str) {
@@ -189,11 +208,17 @@ pub async fn record_and_throttle_http(bytes: usize) {
         let wait_duration = {
             let mut bucket = HTTP_BUCKET.lock().await;
             let now = Instant::now();
+            let epoch = SPEED_LIMIT_EPOCH.load(Ordering::Relaxed);
+            if bucket.epoch != epoch {
+                bucket.tokens = 0.0;
+                bucket.last_refill = now;
+                bucket.epoch = epoch;
+            }
             let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
             bucket.last_refill = now;
-            // Allow at most 1 second of burst capacity so throttling stays smooth.
+            // Allow at most 1 second of burst capacity and cap negative debt at 5s.
             bucket.tokens = (bucket.tokens + elapsed * rate_bps).min(rate_bps);
-            bucket.tokens -= bytes as f64;
+            bucket.tokens = (bucket.tokens - bytes as f64).max(-5.0 * rate_bps);
             if bucket.tokens < 0.0 {
                 Some(Duration::from_secs_f64((-bucket.tokens) / rate_bps))
             } else {
@@ -206,10 +231,23 @@ pub async fn record_and_throttle_http(bytes: usize) {
         }
     }
 
-    let mut tracker = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    tracker.prune(now);
-    tracker.http_samples.push_back((now, bytes as u64));
+    {
+        let mut tracker = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some((last_ts, last_bytes)) = tracker.http_samples.back_mut() {
+            if now.duration_since(*last_ts) < Duration::from_millis(50) {
+                *last_bytes = last_bytes.saturating_add(bytes as u64);
+                drop(tracker);
+                wake_monitor();
+                return;
+            }
+        }
+        if tracker.http_samples.len() > 256 {
+            tracker.prune(now);
+        }
+        tracker.http_samples.push_back((now, bytes as u64));
+    }
+    wake_monitor();
 }
 
 pub fn current_network_status() -> NetworkStatus {
@@ -222,18 +260,30 @@ pub fn emit_network_status(app: &HostRef) {
 }
 
 /// Starts the background monitor that emits `"network-status"` whenever speed,
-/// active download count, or limit changes.
+/// active download count, or limit changes. Sleeps indefinitely when idle so
+/// it consumes no CPU between downloads.
 pub fn start_monitor(app: HostRef) {
     tokio::spawn(async move {
         let mut last: Option<NetworkStatus> = None;
         let mut ticker = tokio::time::interval(MONITOR_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            ticker.tick().await;
-            let current = current_network_status();
+            let (current, has_pending_samples) = {
+                let mut tracker = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+                let snap = tracker.snapshot(Instant::now(), speed_limit_kbps());
+                let pending =
+                    !tracker.ytdlp_transfers.is_empty() || !tracker.http_samples.is_empty();
+                (snap, pending)
+            };
             if last.as_ref() != Some(&current) {
                 emit(&app, "network-status", current.clone());
                 last = Some(current);
+            }
+            if has_pending_samples {
+                ticker.tick().await;
+            } else {
+                MONITOR_NOTIFY.notified().await;
+                ticker.reset();
             }
         }
     });
@@ -252,15 +302,15 @@ pub fn parse_yt_dlp_speed_bps(line: &str) -> Option<u64> {
         return None;
     }
 
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    for (idx, tok) in tokens.iter().enumerate() {
-        if *tok == "at" {
-            let candidate = tokens.get(idx + 1)?;
+    let mut tokens = trimmed.split_whitespace();
+    while let Some(tok) = tokens.next() {
+        if tok == "at" {
+            let candidate = tokens.next()?;
             if let Some(bps) = parse_rate_token(candidate) {
                 return Some(bps);
             }
             // Handle rare cases with space between number and unit, e.g. `100 B/s`
-            if let (Ok(num), Some(unit)) = (candidate.parse::<f64>(), tokens.get(idx + 2)) {
+            if let (Ok(num), Some(unit)) = (candidate.parse::<f64>(), tokens.next()) {
                 if let Some(mult) = rate_unit_multiplier(unit) {
                     if num.is_finite() && num >= 0.0 {
                         return Some((num * mult).round() as u64);
@@ -333,7 +383,10 @@ mod tests {
     fn normalizes_and_formats_speed_limits() {
         assert_eq!(normalize_speed_limit_kbps(None), None);
         assert_eq!(normalize_speed_limit_kbps(Some(0)), None);
-        assert_eq!(normalize_speed_limit_kbps(Some(4)), Some(MIN_SPEED_LIMIT_KBPS));
+        assert_eq!(
+            normalize_speed_limit_kbps(Some(4)),
+            Some(MIN_SPEED_LIMIT_KBPS)
+        );
         assert_eq!(normalize_speed_limit_kbps(Some(2048)), Some(2048));
         assert_eq!(
             normalize_speed_limit_kbps(Some(9_999_999)),

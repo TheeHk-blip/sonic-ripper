@@ -73,6 +73,10 @@ pub struct ErrorPayload {
 }
 
 impl AppError {
+    pub fn is_auth_error(&self) -> bool {
+        matches!(self, AppError::Forbidden | AppError::YoutubeBotDetected)
+    }
+
     pub fn code(&self) -> Option<&'static str> {
         match self {
             AppError::YoutubeBotDetected => Some("YOUTUBE_BOT_DETECTED"),

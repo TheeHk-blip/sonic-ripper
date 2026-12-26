@@ -1,7 +1,7 @@
 import { memo } from 'react';
 import { Track } from '../types';
-import { motion } from 'motion/react';
 import { Download, CheckCircle, XCircle, Clock, Play } from 'lucide-react';
+import ProgressBar from './ui/ProgressBar';
 
 interface TrackRowProps {
   track: Track;
@@ -9,9 +9,15 @@ interface TrackRowProps {
   onDownloadSingle: (track: Track) => void;
   onCancelSingle: (track: Track) => void;
   onPlayTrack: (track: Track) => void;
-  activeTrackId?: string | null;
+  isActive?: boolean;
   isBatchDownloading?: boolean;
   isFolderDownloading?: boolean;
+}
+
+function formatTime(secs: number): string {
+  const minutes = Math.floor(secs / 60);
+  const remainingSecs = secs % 60;
+  return `${minutes}:${remainingSecs < 10 ? '0' : ''}${remainingSecs}`;
 }
 
 function TrackRow({
@@ -20,16 +26,10 @@ function TrackRow({
   onDownloadSingle,
   onCancelSingle,
   onPlayTrack,
-  activeTrackId,
+  isActive,
   isBatchDownloading,
   isFolderDownloading,
 }: TrackRowProps) {
-  const formatTime = (secs: number) => {
-    const minutes = Math.floor(secs / 60);
-    const remainingSecs = secs % 60;
-    return `${minutes}:${remainingSecs < 10 ? '0' : ''}${remainingSecs}`;
-  };
-
   const isProcessing =
     track.status === 'scraping' ||
     track.status === 'downloading' ||
@@ -39,11 +39,9 @@ function TrackRow({
   const trackNumStr = String(index + 1).padStart(2, '0');
 
   return (
-    <motion.div
+    <div
       id={`track-item-${track.id}`}
-      initial={{ opacity: 0, y: 12 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.2 }}
+      style={{ contain: 'layout style paint' }}
       className="flex flex-1 flex-col border-b border-olive px-5 py-1 md:py-3"
     >
       <div className="flex flex-row items-center w-full gap-4">
@@ -58,11 +56,13 @@ function TrackRow({
             <img
               src={track.coverUrl}
               alt={track.title}
+              loading="lazy"
+              decoding="async"
               referrerPolicy="no-referrer"
               className="w-full h-full aspect-square object-cover rounded-sm group-hover:scale-102 transition-transform duration-300"
             />
             <div className="absolute inset-0 flex items-center justify-center transition-all duration-300">
-              {activeTrackId === track.id ? (
+              {isActive ? (
                 <div className="flex items-end gap-0.5 size-4 justify-center">
                   <div
                     className="w-0.5 bg-rust h-2.5 animate-bounce"
@@ -79,7 +79,7 @@ function TrackRow({
                 </div>
               ) : (
                 <Play
-                  className="size-4 text-gold backdrop-blur-2xl p-0,5 rounded-xs transition-colors"
+                  className="size-4 text-gold bg-charcoal/50 p-0.5 rounded-xs transition-colors"
                   style={{ strokeWidth: 3 }}
                 />
               )}
@@ -143,7 +143,7 @@ function TrackRow({
       </div>
 
       {/* Progress Bar */}
-      {isProcessing && track.status !== 'transcoding' && (
+      {isProcessing && (
         <div className="flex flex-col w-full px-2 my-2">
           <div className="flex items-center text-xs justify-between uppercase">
             <span>
@@ -151,18 +151,19 @@ function TrackRow({
                 ? 'SCRAPING STREAM URL'
                 : track.status === 'downloading'
                   ? 'DOWNLOADING'
-                  : 'INJECTING TAGS &  ARTWORK'}
+                  : track.status === 'transcoding'
+                    ? 'TRANSCODING'
+                    : 'INJECTING TAGS &  ARTWORK'}
             </span>
             <span>{track.progress}%</span>
           </div>
-          <div className="w-full bg-cream h-1 overflow-hidden">
-            <motion.div
-              className="h-full bg-rust"
-              initial={{ width: '0%' }}
-              animate={{ width: `${track.progress}%` }}
-              transition={{ duration: 0.1 }}
-            />
-          </div>
+          <ProgressBar
+            value={track.progress}
+            heightClassName="h-1"
+            trackClassName="bg-cream"
+            fillClassName="bg-rust"
+            transitionClassName="transition-transform duration-100"
+          />
         </div>
       )}
 
@@ -173,7 +174,7 @@ function TrackRow({
           <p>{track.error}</p>
         </div>
       )}
-    </motion.div>
+    </div>
   );
 }
 

@@ -19,22 +19,23 @@ pub mod network;
 pub mod settings;
 pub mod spotify;
 pub mod tag_fixer;
+pub mod update;
 pub mod wiki;
 pub mod youtube;
 pub mod ytm_index;
 
 pub use analyze::{
     analyze, analyze_with_hints, analyze_with_hints_and_exclusions,
-    analyze_with_hints_exclusions_and_credits, AnalyzeProgress,
+    analyze_with_hints_exclusions_and_credits, resolve_scraped_playlist_stream, AnalyzeProgress,
 };
 pub use catalog::{
     cancel_artist_catalog, discover_artist_catalog, download_artist_catalog,
     CatalogDiscoverRequest, CatalogDiscoverResult, CatalogDownloadRequest, CatalogDownloadResult,
-    CatalogItem, CatalogItemOutcome,
+    CatalogItem, CatalogItemOutcome, ExplicitPreference,
 };
 pub use download::{
-    download_batch, download_track, probe_audio_tags, retag_file, DownloadBatchArgs,
-    DownloadTrackArgs,
+    compute_collection_display_name, download_batch, download_batch_stream, download_track,
+    probe_audio_tags, retag_file, DownloadBatchArgs, DownloadTrackArgs,
 };
 pub use error::{AppError, AppResult};
 pub use host::{Host, HostRef};

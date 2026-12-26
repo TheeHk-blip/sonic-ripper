@@ -42,23 +42,28 @@ export function queueReleaseNotes(version: string, notes: string | null | undefi
   safeSet(PENDING_RELEASE_NOTES_KEY, JSON.stringify({ version, notes: trimmed }));
 }
 
+export type VersionCheckResult = {
+  upgraded: boolean;
+  notes: PendingReleaseNotes | null;
+};
+
 /**
- * Returns the saved notes once, on the first launch of a new version.
- * Fresh installs and launches without a matching queued update are skipped.
+ * Checks whether this launch is the first run of a new version and returns any
+ * matching queued notes once. Fresh installs and same-version launches are skipped.
  */
-export function consumeReleaseNotesForVersion(currentVersion: string): PendingReleaseNotes | null {
+export function consumeReleaseNotesCheck(currentVersion: string): VersionCheckResult {
   const lastSeenVersion = safeGet(LAST_SEEN_VERSION_KEY);
   safeSet(LAST_SEEN_VERSION_KEY, currentVersion);
 
   if (!lastSeenVersion || lastSeenVersion === currentVersion) {
     safeRemove(PENDING_RELEASE_NOTES_KEY);
-    return null;
+    return { upgraded: false, notes: null };
   }
 
   const raw = safeGet(PENDING_RELEASE_NOTES_KEY);
   safeRemove(PENDING_RELEASE_NOTES_KEY);
 
-  if (!raw) return null;
+  if (!raw) return { upgraded: true, notes: null };
 
   try {
     const pending = JSON.parse(raw) as Partial<PendingReleaseNotes>;
@@ -67,12 +72,20 @@ export function consumeReleaseNotesForVersion(currentVersion: string): PendingRe
       typeof pending.notes !== 'string' ||
       !pending.notes.trim()
     ) {
-      return null;
+      return { upgraded: true, notes: null };
     }
 
-    return { version: currentVersion, notes: pending.notes.trim() };
+    return { upgraded: true, notes: { version: currentVersion, notes: pending.notes.trim() } };
   } catch (err) {
     console.error('[releaseNotes] failed to parse saved notes:', err);
-    return null;
+    return { upgraded: true, notes: null };
   }
+}
+
+/**
+ * Returns the saved notes once, on the first launch of a new version.
+ * Fresh installs and launches without a matching queued update are skipped.
+ */
+export function consumeReleaseNotesForVersion(currentVersion: string): PendingReleaseNotes | null {
+  return consumeReleaseNotesCheck(currentVersion).notes;
 }
